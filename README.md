@@ -70,10 +70,14 @@ token.
 | --- | --- |
 | `/health` | JSON health/status response; use for Railway health checks |
 | `/` | Team trading interface |
+| `/terminal` | Team terminal alias |
 | `/admin` | Admin control interface |
 | `/board` | Public leaderboard |
-| `/ws/team?token=...` | Team WebSocket |
-| `/ws/admin?token=...` | Admin WebSocket |
+| `/api/login/team` | Verify a team token and create a session |
+| `/api/login/admin` | Verify the admin token and create a session |
+| `/api/admin/credentials.csv` | Download login credentials after admin login |
+| `/ws/team` | Team WebSocket |
+| `/ws/admin` | Admin WebSocket |
 | `/ws/board` | Board WebSocket |
 
 The browser interfaces automatically switch between `ws://` and `wss://`
@@ -82,6 +86,26 @@ according to the page protocol.
 Team credentials are exchanged through a same-origin login endpoint and stored
 in an HttpOnly session cookie. Team links use a URL fragment, so the token is
 not sent to the server or included in server access logs.
+
+## Generate login credentials
+
+The admin console includes a **Download Login CSV** button after admin login.
+The download contains one row for every team plus one admin row. It is
+sensitive and should be shared through a secure channel.
+
+To generate the same CSV locally:
+
+```bash
+VYRON_ADMIN_TOKEN="..." \
+VYRON_SEED="..." \
+VYRON_TEAMS=config/teams.csv \
+python scripts/generate_credentials.py \
+  --base-url https://YOUR-SERVICE.onrender.com
+```
+
+The generated `config/login_credentials.csv` is ignored by Git. The CSV
+contains `role`, `team_id`, `team_name`, `track`, `login_token`, and
+`login_link`. The admin row uses `VYRON_ADMIN_TOKEN`.
 
 ## Validation
 

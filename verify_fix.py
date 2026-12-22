@@ -41,6 +41,7 @@ async def test_server():
         '/api/login/team',
         '/api/login/admin',
         '/api/logout',
+        '/api/admin/credentials.csv',
         '/',
         '/terminal',
         '/admin',

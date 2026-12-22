@@ -4,6 +4,8 @@ Serves web UI and handles WebSocket connections
 """
 import os
 import sys
+import csv
+import io
 import json
 import time
 import asyncio
@@ -168,6 +170,32 @@ class ExchangeServer:
         if not isinstance(token, str):
             return False
         return secrets.compare_digest(self.admin_token, token)
+
+    def credentials_csv(self, base_url: str) -> str:
+        """Generate a sensitive login credential CSV for an authenticated admin."""
+        output = io.StringIO(newline='')
+        writer = csv.writer(output, lineterminator='\n')
+        writer.writerow([
+            'role', 'team_id', 'team_name', 'track', 'login_token', 'login_link'
+        ])
+        for team_id, team in self.teams.items():
+            writer.writerow([
+                'team',
+                team_id,
+                team.team_name,
+                team.track,
+                team.token,
+                f"{base_url}/#t={team.token}"
+            ])
+        writer.writerow([
+            'admin',
+            'ADMIN',
+            'Administrator',
+            '',
+            self.admin_token,
+            f"{base_url}/admin"
+        ])
+        return output.getvalue()
 
     def create_team_session(self, team_id: str) -> str:
         session_id = secrets.token_urlsafe(32)
@@ -685,6 +713,24 @@ async def handle_logout(request):
     return response
 
 
+async def handle_admin_credentials(request):
+    """Download the generated team and admin credential CSV."""
+    if not server.resolve_admin_session(request.cookies.get('admin_session')):
+        return web.Response(status=401)
+    forwarded_proto = request.headers.get('X-Forwarded-Proto')
+    protocol = forwarded_proto.split(',', 1)[0].strip() if forwarded_proto else request.scheme
+    base_url = f"{protocol}://{request.host}"
+    return web.Response(
+        text=server.credentials_csv(base_url),
+        content_type='text/csv',
+        headers={
+            'Content-Disposition': 'attachment; filename="login_credentials.csv"',
+            'Cache-Control': 'no-store',
+            'Pragma': 'no-cache'
+        }
+    )
+
+
 async def handle_websocket_team(request):
     """WebSocket handler for teams"""
     team_id = server.resolve_team_session(request.cookies.get('team_session'))
@@ -804,6 +850,7 @@ def create_app():
     app.router.add_post('/api/login/team', handle_login_team)
     app.router.add_post('/api/login/admin', handle_login_admin)
     app.router.add_post('/api/logout', handle_logout)
+    app.router.add_get('/api/admin/credentials.csv', handle_admin_credentials)
     
     # Serve static files
     static_dir = Path(__file__).parent.parent / 'web' / 'static'

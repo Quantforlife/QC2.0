@@ -14,6 +14,63 @@
             padding: 20px;
         }
 
+        .login-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 1000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            background: #0a0e1a;
+        }
+
+        .login-overlay[hidden] {
+            display: none;
+        }
+
+        .login-card {
+            width: min(420px, 100%);
+            padding: 32px;
+            background: #1a1f2e;
+            border: 1px solid #2a2f3e;
+            border-radius: 12px;
+        }
+
+        .login-card h1 {
+            margin-bottom: 8px;
+            font-size: 24px;
+        }
+
+        .login-card p {
+            margin-bottom: 24px;
+            color: #9ca3af;
+            line-height: 1.5;
+        }
+
+        .login-card label {
+            display: block;
+            margin-bottom: 8px;
+            font-size: 13px;
+        }
+
+        .login-card input {
+            width: 100%;
+            padding: 12px;
+            margin-bottom: 12px;
+            background: #0f1419;
+            border: 1px solid #2a2f3e;
+            border-radius: 6px;
+            color: #e0e0e0;
+        }
+
+        .login-message {
+            min-height: 20px;
+            margin-bottom: 12px;
+            color: #ef4444;
+            font-size: 13px;
+        }
+
         .container {
             max-width: 1400px;
             margin: 0 auto;
@@ -327,6 +384,17 @@
     </style>
 </head>
 <body>
+    <div class="login-overlay" id="adminLoginOverlay">
+        <form class="login-card" id="adminLoginForm">
+            <h1>Admin login</h1>
+            <p>Enter the admin token configured for this exchange.</p>
+            <label for="adminToken">Admin token</label>
+            <input id="adminToken" type="password" autocomplete="current-password" autofocus>
+            <div class="login-message" id="adminLoginMessage"></div>
+            <button class="btn btn-primary" type="submit" style="width: 100%;">Log in</button>
+        </form>
+    </div>
+
     <div class="connection-status disconnected" id="connStatus">
         <span id="connText">Disconnected</span>
     </div>
@@ -398,6 +466,7 @@
                 <button class="btn btn-warning" onclick="sendCommand('RESUME')" id="btnResume" disabled>▶ Resume</button>
                 <button class="btn btn-danger" onclick="endRound()" id="btnEnd" disabled>⏹ End Round</button>
                 <button class="btn btn-secondary" onclick="sendCommand('RESET')" id="btnReset">🔄 Reset</button>
+                <button class="btn btn-secondary" onclick="downloadCredentials()">⬇ Download Login CSV</button>
             </div>
         </div>
 
@@ -445,13 +514,14 @@
         let selectedRound = null;
         const logs = [];
 
-        async function connect() {
-            const token = prompt('Enter admin token:');
+        async function loginAdmin(event) {
+            event.preventDefault();
+            const token = document.getElementById('adminToken').value.trim();
+            const message = document.getElementById('adminLoginMessage');
             if (!token) {
-                addLog('No token provided', 'error');
+                message.textContent = 'Enter the admin token.';
                 return;
             }
-
             try {
                 const response = await fetch('/api/login/admin', {
                     method: 'POST',
@@ -464,14 +534,19 @@
                 });
 
                 if (!response.ok) {
-                    addLog('Invalid admin token', 'error');
+                    message.textContent = 'Invalid admin token.';
                     return;
                 }
             } catch {
-                addLog('Unable to verify admin token', 'error');
+                message.textContent = 'Unable to verify the admin token.';
                 return;
             }
 
+            document.getElementById('adminLoginOverlay').hidden = true;
+            connect();
+        }
+
+        function connect() {
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             ws = new WebSocket(`${protocol}//${window.location.host}/ws/admin`);
 
@@ -496,6 +571,29 @@
                 const data = JSON.parse(event.data);
                 handleMessage(data);
             };
+        }
+
+        async function downloadCredentials() {
+            try {
+                const response = await fetch('/api/admin/credentials.csv', {
+                    credentials: 'same-origin'
+                });
+                if (!response.ok) {
+                    showAlert('Admin session required', 'danger');
+                    return;
+                }
+                const blob = await response.blob();
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = 'login_credentials.csv';
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                URL.revokeObjectURL(url);
+            } catch {
+                showAlert('Unable to download credentials', 'danger');
+            }
         }
 
         function handleMessage(data) {
@@ -620,7 +718,7 @@
 
         // Initialize
         addLog('Admin console initialized', 'info');
-        connect();
+        document.getElementById('adminLoginForm').addEventListener('submit', loginAdmin);
     </script>
 </body>
 </html>

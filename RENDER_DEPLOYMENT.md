@@ -57,8 +57,9 @@ After the first deployment:
 2. Check `https://YOUR-SERVICE.onrender.com/health`.
 3. Confirm the response contains `"ok": true` and the expected team count.
 4. Open `/admin` and authenticate with `VYRON_ADMIN_TOKEN`.
-5. Open `/board`.
-6. Test a team link generated from `VYRON_SEED` and the team's ID.
+5. Use **Download Login CSV** to retrieve every team token and the admin login.
+6. Open `/board`.
+7. Test a team link generated from `VYRON_SEED` and the team's ID.
 
 Expected health response:
 
@@ -100,6 +101,10 @@ Use the exact deployed `VYRON_SEED`. Do not print or commit real team links.
 The fragment (`#t=...`) is handled by the browser and is not sent to Render.
 The team interface validates the token through a login endpoint, sets an
 HttpOnly session cookie, and removes the credential from the address bar.
+
+The credentials CSV is generated only after admin authentication. It contains
+the admin token and every team token, so store and share it through a secure
+channel. The file is not committed to Git.
 
 ## 6. Operational checklist
 
