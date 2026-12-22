@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: vyron-exchange
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m server.app
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: VYRON_ADMIN_TOKEN
+        sync: false
+      - key: VYRON_SEED
+        sync: false
+      - key: VYRON_TEAMS
+        value: config/teams.csv

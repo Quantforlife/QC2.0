@@ -7,16 +7,16 @@ leaderboard, WebSocket APIs, and market health endpoint.
 ## Production requirements
 
 - Python 3.12
-- A persistent Railway service
+- A persistent Render web service
 - A team roster in `config/teams.csv`
 - Three required environment variables:
   - `VYRON_ADMIN_TOKEN`: long, random admin password
   - `VYRON_SEED`: stable, random seed used to generate team tokens
   - `VYRON_TEAMS`: roster path (`config/teams.csv` in the repository)
-- Railway-provided `PORT`
+- Render-provided `PORT`
 
 `HOST` is optional and defaults to `0.0.0.0`. Do not set `PORT` manually on
-Railway; Railway injects it.
+Render; Render injects it.
 
 ## Local setup
 
@@ -95,7 +95,7 @@ In another terminal:
 curl http://localhost:8000/health
 ```
 
-## Railway
+## Render
 
-See [RAILWAY_DEPLOYMENT.md](RAILWAY_DEPLOYMENT.md) for the complete deployment
+See [RENDER_DEPLOYMENT.md](RENDER_DEPLOYMENT.md) for the complete deployment
 and operational checklist.
