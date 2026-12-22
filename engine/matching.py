@@ -5,6 +5,7 @@ Simple, fast in-memory order matching with event sourcing
 import time
 import json
 import math
+import threading
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple
 from enum import Enum
@@ -34,6 +35,7 @@ class Order:
     price: Optional[float] = None  # None for market orders
     timestamp: float = field(default_factory=time.time)
     filled: int = 0
+    sequence: int = 0
     
     @property
     def remaining(self) -> int:
@@ -64,12 +66,12 @@ class Position:
     asset: str
     quantity: int = 0
     cash_effect: float = 0.0  # Net cash from trades in this asset
+    average_entry_price: float = 0.0
+    realised_pnl: float = 0.0
     
     @property
     def avg_cost(self) -> float:
-        if self.quantity == 0:
-            return 0.0
-        return -self.cash_effect / self.quantity
+        return self.average_entry_price
 
 
 class OrderBook:
@@ -78,13 +80,19 @@ class OrderBook:
     def __init__(self, asset: str):
         self.asset = asset
         # Buy side: max heap (negative prices for heapq)
-        self.bids: List[Tuple[float, float, Order]] = []  # (-price, timestamp, order)
+        self.bids: List[Tuple[float, int, Order]] = []  # (-price, sequence, order)
         # Sell side: min heap
-        self.asks: List[Tuple[float, float, Order]] = []  # (price, timestamp, order)
+        self.asks: List[Tuple[float, int, Order]] = []  # (price, sequence, order)
         self.orders: Dict[str, Order] = {}
+        self.sequence_counter = 0
         
     def add_order(self, order: Order) -> List[Fill]:
         """Add order and match immediately. Returns fills."""
+        if order.sequence <= 0:
+            self.sequence_counter += 1
+            order.sequence = self.sequence_counter
+        else:
+            self.sequence_counter = max(self.sequence_counter, order.sequence)
         fills = []
         
         if order.order_type == OrderType.MARKET:
@@ -92,13 +100,13 @@ class OrderBook:
         else:
             fills = self._match_limit_order(order)
             
-        # Add to book if not fully filled
-        if not order.is_complete:
+        # Market orders never rest; only unmatched limit orders enter the book.
+        if order.order_type == OrderType.LIMIT and not order.is_complete:
             self.orders[order.order_id] = order
             if order.side == Side.BUY:
-                heapq.heappush(self.bids, (-order.price, order.timestamp, order))
+                heapq.heappush(self.bids, (-order.price, order.sequence, order))
             else:
-                heapq.heappush(self.asks, (order.price, order.timestamp, order))
+                heapq.heappush(self.asks, (order.price, order.sequence, order))
                 
         return fills
     
@@ -117,7 +125,7 @@ class OrderBook:
         
         while order.remaining > 0 and heap:
             # Peek at best price
-            price_key, ts, counter_order = heap[0]
+            price_key, sequence, counter_order = heap[0]
             
             # Lazy deletion: skip cancelled orders
             if counter_order.order_id not in self.orders:
@@ -152,7 +160,7 @@ class OrderBook:
         heap = self.asks if order.side == Side.BUY else self.bids
         
         while order.remaining > 0 and heap:
-            price_key, ts, counter_order = heap[0]
+            price_key, sequence, counter_order = heap[0]
             
             # Lazy deletion
             if counter_order.order_id not in self.orders:
@@ -278,18 +286,38 @@ class MatchingEngine:
         self.order_counter = 0
         self.fill_counter = 0
         self.event_log: List[Dict] = []
+        self.lock = threading.RLock()
         
-    def register_team(self, team_id: str, starting_cash: float = 100000.0):
+    def register_team(self, team_id: str, starting_cash: float = 100000.0,
+                      starting_inventory: int = 0):
         """Register a team"""
-        self.cash[team_id] = starting_cash
-        self.reserved_cash[team_id] = 0.0
-        self.positions[team_id] = {asset: Position(asset) for asset in self.assets}
-        self.reserved_positions[team_id] = {asset: 0 for asset in self.assets}
-        self._log_event("TEAM_REGISTERED", {"team_id": team_id, "cash": starting_cash})
+        with self.lock:
+            self.cash[team_id] = starting_cash
+            self.reserved_cash[team_id] = 0.0
+            self.positions[team_id] = {
+                asset: Position(asset, quantity=starting_inventory)
+                for asset in self.assets
+            }
+            self.reserved_positions[team_id] = {asset: 0 for asset in self.assets}
+            self._log_event("TEAM_REGISTERED", {
+                "team_id": team_id,
+                "cash": starting_cash,
+                "starting_inventory": starting_inventory
+            })
+
+    def register_house_market_maker(self):
+        """Register the special house liquidity team."""
+        self.register_team("HOUSE_MM", starting_cash=1e12, starting_inventory=1e9)
         
     def submit_order(self, team_id: str, asset: str, side: str, 
                      order_type: str, quantity: int, price: Optional[float] = None) -> Dict:
         """Submit an order. Returns result with fills."""
+        with self.lock:
+            return self._submit_order(team_id, asset, side, order_type, quantity, price)
+
+    def _submit_order(self, team_id: str, asset: str, side: str,
+                      order_type: str, quantity: int,
+                      price: Optional[float] = None) -> Dict:
         # Validate
         if asset not in self.books:
             return {"error": "Invalid asset"}
@@ -339,7 +367,8 @@ class MatchingEngine:
             side=side_enum,
             order_type=order_type_enum,
             quantity=quantity,
-            price=price
+            price=price,
+            sequence=self.order_counter
         )
 
         if order_type_enum == OrderType.LIMIT:
@@ -367,15 +396,16 @@ class MatchingEngine:
     
     def cancel_order(self, team_id: str, order_id: str) -> bool:
         """Cancel an order"""
-        reservation = self.order_reservations.get(order_id)
-        if reservation and reservation['team_id'] != team_id:
+        with self.lock:
+            reservation = self.order_reservations.get(order_id)
+            if reservation and reservation['team_id'] != team_id:
+                return False
+            for book in self.books.values():
+                if book.cancel_order(order_id):
+                    self._release_order_reservation(order_id)
+                    self._log_event("ORDER_CANCELLED", {"team_id": team_id, "order_id": order_id})
+                    return True
             return False
-        for book in self.books.values():
-            if book.cancel_order(order_id):
-                self._release_order_reservation(order_id)
-                self._log_event("ORDER_CANCELLED", {"team_id": team_id, "order_id": order_id})
-                return True
-        return False
 
     def _reserve_order(self, order: Order):
         """Reserve cash or inventory for a resting limit order."""
@@ -438,15 +468,38 @@ class MatchingEngine:
     
     def _apply_fill(self, fill: Fill):
         """Update positions from a fill"""
+        if fill.buyer_id == fill.seller_id:
+            self._release_fill_reservation(
+                fill.buy_order_id,
+                fill.quantity,
+                fill.quantity * fill.price
+            )
+            self._release_fill_reservation(fill.sell_order_id, fill.quantity)
+            return
+
         # Buyer
         buyer_pos = self.positions[fill.buyer_id][fill.asset]
+        old_quantity = buyer_pos.quantity
+        if old_quantity > 0:
+            buyer_pos.average_entry_price = (
+                (old_quantity * buyer_pos.average_entry_price
+                 + fill.quantity * fill.price)
+                / (old_quantity + fill.quantity)
+            )
+        else:
+            buyer_pos.average_entry_price = fill.price
         buyer_pos.quantity += fill.quantity
         buyer_pos.cash_effect -= fill.quantity * fill.price
         self.cash[fill.buyer_id] -= fill.quantity * fill.price
         
         # Seller
         seller_pos = self.positions[fill.seller_id][fill.asset]
+        seller_pos.realised_pnl += (
+            fill.price - seller_pos.average_entry_price
+        ) * fill.quantity
         seller_pos.quantity -= fill.quantity
+        if seller_pos.quantity == 0:
+            seller_pos.average_entry_price = 0.0
         seller_pos.cash_effect += fill.quantity * fill.price
         self.cash[fill.seller_id] += fill.quantity * fill.price
         self._release_fill_reservation(
@@ -458,38 +511,161 @@ class MatchingEngine:
     
     def get_team_state(self, team_id: str, prices: Dict[str, float]) -> Dict:
         """Get team's full state"""
-        if team_id not in self.cash:
-            return {}
-            
-        positions = {}
-        total_value = self.cash[team_id]
-        
-        for asset, pos in self.positions[team_id].items():
-            if pos.quantity != 0:
-                positions[asset] = {
-                    "quantity": pos.quantity,
-                    "avg_cost": pos.avg_cost,
-                    "market_value": pos.quantity * prices.get(asset, 0)
-                }
-                total_value += positions[asset]["market_value"]
-                
-        return {
-            "team_id": team_id,
-            "cash": self.cash[team_id],
-            "positions": positions,
-            "total_value": total_value
-        }
+        with self.lock:
+            if team_id not in self.cash or team_id == "HOUSE_MM":
+                return {}
+
+            positions = {}
+            total_value = self.cash[team_id]
+            realised_pnl = 0.0
+            unrealised_pnl = 0.0
+
+            for asset, pos in self.positions[team_id].items():
+                realised_pnl += pos.realised_pnl
+                if pos.quantity != 0:
+                    market_value = pos.quantity * prices.get(asset, 0)
+                    position_unrealised_pnl = (
+                        prices.get(asset, 0) - pos.average_entry_price
+                    ) * pos.quantity
+                    positions[asset] = {
+                        "quantity": pos.quantity,
+                        "average_entry_price": pos.average_entry_price,
+                        "avg_cost": pos.average_entry_price,
+                        "realised_pnl": pos.realised_pnl,
+                        "unrealised_pnl": position_unrealised_pnl,
+                        "pnl": pos.realised_pnl + position_unrealised_pnl,
+                        "market_value": market_value
+                    }
+                    total_value += market_value
+                    unrealised_pnl += position_unrealised_pnl
+
+            return {
+                "team_id": team_id,
+                "cash": self.cash[team_id],
+                "positions": positions,
+                "total_value": total_value,
+                "realised_pnl": realised_pnl,
+                "unrealised_pnl": unrealised_pnl,
+                "total_pnl": realised_pnl + unrealised_pnl,
+                "open_orders": self.get_open_orders(team_id),
+                "trade_history": self.get_trade_history(team_id)
+            }
+
+    def ensure_market_liquidity(self, asset: str, mid_price: float,
+                                spread: float = 0.01,
+                                quantity: int = 1_000_000) -> Dict:
+        """Ensure house bid and ask limit quotes exist."""
+        with self.lock:
+            if asset not in self.books:
+                return {"error": "Invalid asset"}
+            if "HOUSE_MM" not in self.cash:
+                self.register_house_market_maker()
+
+            half_spread = spread / 2
+            bid_price = round(mid_price * (1 - half_spread), 2)
+            ask_price = round(mid_price * (1 + half_spread), 2)
+            for side, price in (("BUY", bid_price), ("SELL", ask_price)):
+                side_enum = Side[side]
+                matching_orders = [
+                    order for order in self.books[asset].orders.values()
+                    if order.team_id == "HOUSE_MM"
+                    and order.side == side_enum
+                    and order.order_type == OrderType.LIMIT
+                    and order.price == price
+                ]
+                if sum(order.remaining for order in matching_orders) >= quantity:
+                    continue
+                for order in list(self.books[asset].orders.values()):
+                    if order.team_id == "HOUSE_MM" and order.side == side_enum:
+                        self.cancel_order("HOUSE_MM", order.order_id)
+                result = self.submit_order(
+                    "HOUSE_MM", asset, side, "LIMIT", quantity, price
+                )
+                if "error" in result:
+                    return result
+            return {"bid": bid_price, "ask": ask_price}
+
+    def close_position(self, team_id: str, asset: str) -> Dict:
+        """Market sell an entire positive position."""
+        with self.lock:
+            if team_id not in self.positions or asset not in self.positions[team_id]:
+                return {"error": "Team or asset not registered"}
+            quantity = self.positions[team_id][asset].quantity
+            if quantity <= 0:
+                return {"order_id": None, "fills": [], "remaining": 0}
+            return self.submit_order(team_id, asset, "SELL", "MARKET", quantity)
+
+    def close_all(self, team_id: str) -> Dict:
+        """Close all positive positions without cancelling open orders."""
+        with self.lock:
+            result = {"closed": [], "errors": [], "fills": []}
+            if team_id not in self.positions:
+                result["errors"].append({"asset": None, "error": "Team not registered"})
+                return result
+            for asset, position in list(self.positions[team_id].items()):
+                if position.quantity <= 0:
+                    continue
+                close_result = self.close_position(team_id, asset)
+                if "error" in close_result:
+                    result["errors"].append({
+                        "asset": asset,
+                        "error": close_result["error"]
+                    })
+                elif close_result["remaining"] != 0:
+                    result["errors"].append({
+                        "asset": asset,
+                        "error": "Insufficient market liquidity"
+                    })
+                else:
+                    result["closed"].append(asset)
+                result["fills"].extend(close_result.get("fills", []))
+            return result
+
+    def get_open_orders(self, team_id: str) -> List[Dict]:
+        """Return all resting orders owned by a team."""
+        with self.lock:
+            orders = []
+            for book in self.books.values():
+                for order in book.orders.values():
+                    if order.team_id == team_id:
+                        orders.append({
+                            "order_id": order.order_id,
+                            "asset": order.asset,
+                            "side": order.side.value,
+                            "order_type": order.order_type.value,
+                            "quantity": order.quantity,
+                            "remaining": order.remaining,
+                            "price": order.price,
+                            "timestamp": order.timestamp
+                        })
+            return sorted(orders, key=lambda entry: entry["timestamp"])
+
+    def get_trade_history(self, team_id: str) -> List[Dict]:
+        """Return fills involving a team."""
+        with self.lock:
+            return [
+                asdict(fill) for fill in self.fills
+                if fill.buyer_id == team_id or fill.seller_id == team_id
+            ]
+
+    def get_recent_fills(self, limit: int = 50) -> List[Dict]:
+        """Return the latest actual fills."""
+        with self.lock:
+            if limit <= 0:
+                return []
+            return [asdict(fill) for fill in self.fills[-limit:]]
     
     def get_market_data(self) -> Dict:
         """Get all market data"""
-        data = {}
-        for asset, book in self.books.items():
-            data[asset] = {
-                "best_bid": book.get_best_bid(),
-                "best_ask": book.get_best_ask(),
-                "depth": book.get_depth()
-            }
-        return data
+        with self.lock:
+            data = {}
+            for asset, book in self.books.items():
+                data[asset] = {
+                    "best_bid": book.get_best_bid(),
+                    "best_ask": book.get_best_ask(),
+                    "depth": book.get_depth()
+                }
+            return data
     
     def _log_event(self, event_type: str, data: Dict):
         """Log an event for replay"""

@@ -239,6 +239,27 @@
             gap: 12px;
         }
 
+        .timeframe-switcher {
+            display: flex;
+            gap: 4px;
+            margin-left: auto;
+        }
+
+        .timeframe-button {
+            padding: 5px 8px;
+            border: 1px solid #434651;
+            border-radius: 4px;
+            background: #2a2e39;
+            color: #787b86;
+            cursor: pointer;
+            font-size: 11px;
+        }
+
+        .timeframe-button.active {
+            color: #d1d4dc;
+            border-color: #2962ff;
+        }
+
         .chart-asset-name {
             font-size: 18px;
             font-weight: 600;
@@ -405,6 +426,56 @@
 
         .btn-sell:hover:not(:disabled) {
             background: #FF4F5F;
+        }
+
+        .btn-close {
+            width: 100%;
+            margin-top: 8px;
+            background: #2a2e39;
+            color: #d1d4dc;
+            border: 1px solid #434651;
+        }
+
+        .position-summary {
+            padding: 10px 12px;
+            background: #131722;
+            border-radius: 4px;
+            font-size: 12px;
+            line-height: 1.6;
+        }
+
+        .compact-table {
+            width: 100%;
+            font-size: 11px;
+            border-collapse: collapse;
+            margin-top: 8px;
+        }
+
+        .compact-table th,
+        .compact-table td {
+            padding: 7px 6px;
+            border-bottom: 1px solid #2a2e39;
+            text-align: left;
+        }
+
+        .compact-table th {
+            color: #787b86;
+            text-transform: uppercase;
+            font-size: 10px;
+        }
+
+        .compact-table button {
+            padding: 4px 7px;
+            border: 0;
+            border-radius: 3px;
+            background: #f23645;
+            color: #fff;
+            cursor: pointer;
+        }
+
+        .compact-table button:disabled {
+            opacity: .5;
+            cursor: not-allowed;
         }
 
         /* Positions Table */
@@ -673,6 +744,12 @@
                     <span><span class="chart-stat-label">L:</span><span class="chart-stat-value" id="chartLow">-</span></span>
                     <span><span class="chart-stat-label">C:</span><span class="chart-stat-value" id="chartClose">-</span></span>
                 </div>
+                <div class="timeframe-switcher" aria-label="Chart timeframe">
+                    <button type="button" class="timeframe-button active" data-timeframe="1">1s</button>
+                    <button type="button" class="timeframe-button" data-timeframe="5">5s</button>
+                    <button type="button" class="timeframe-button" data-timeframe="15">15s</button>
+                    <button type="button" class="timeframe-button" data-timeframe="60">60s</button>
+                </div>
             </div>
             <div id="chart"></div>
         </div>
@@ -690,7 +767,7 @@
                     Trading locked — waiting for the admin to start the round.
                 </div>
                 <form class="order-form" id="orderForm">
-                    <div class="form-group">
+                    <div class="form-group" id="orderTypeGroup">
                         <label class="form-label">Order Type</label>
                         <select class="form-select" id="orderType">
                             <option value="LIMIT">Limit Order</option>
@@ -713,7 +790,9 @@
                         <button type="button" class="btn btn-buy" id="btnBuy">Buy</button>
                         <button type="button" class="btn btn-sell" id="btnSell">Sell</button>
                     </div>
+                    <button type="button" class="btn btn-close" id="closePosition">Close position</button>
                 </form>
+                <div class="position-summary" id="positionSummary">No position for this asset.</div>
             </div>
 
             <div class="tab-content" data-content="positions">
@@ -736,6 +815,25 @@
             </div>
 
             <div class="tab-content" data-content="advanced" id="advancedContent">
+                <div class="form-label">Open orders</div>
+                <div class="positions-scroll">
+                    <table class="compact-table">
+                        <thead><tr><th>Asset</th><th>Side</th><th>Qty</th><th>Price</th><th></th></tr></thead>
+                        <tbody id="openOrdersBody">
+                            <tr><td colspan="5" style="text-align:center;color:#787b86;">No open orders</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <button type="button" class="btn btn-close" id="closeAll">Close all positions</button>
+                <div class="form-label" style="margin-top:16px;">Trade history</div>
+                <div class="positions-scroll">
+                    <table class="compact-table">
+                        <thead><tr><th>Asset</th><th>Side</th><th>Qty</th><th>Price</th><th>Time</th></tr></thead>
+                        <tbody id="tradeHistoryBody">
+                            <tr><td colspan="5" style="text-align:center;color:#787b86;">No trades</td></tr>
+                        </tbody>
+                    </table>
+                </div>
                 <div class="form-group">
                     <label class="form-label" for="botCode">Advanced bot strategy</label>
                     <textarea id="botCode" class="form-input"
@@ -873,7 +971,14 @@
         let currentAsset = null;
         let chart = null;
         let candleSeries = null;
+        let volumeSeries = null;
         let priceHistory = {};
+        let candleHistory = {};
+        let currentTimeframe = '1';
+        let candleTimeframes = [1, 5, 15, 60];
+        let openOrders = [];
+        let priceLines = [];
+        let pendingRequests = new Map();
         let frozen = false;
         let currentRoundState = 'IDLE';
         let marketSymbols = {};
@@ -904,13 +1009,22 @@
                 },
             });
 
-            candleSeries = chart.addCandlestickSeries({
+            candleSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
                 upColor: '#089981',
                 downColor: '#f23645',
                 borderUpColor: '#089981',
                 borderDownColor: '#f23645',
                 wickUpColor: '#089981',
                 wickDownColor: '#f23645',
+            });
+
+            volumeSeries = chart.addSeries(LightweightCharts.HistogramSeries, {
+                priceFormat: { type: 'volume' },
+                priceScaleId: '',
+                color: '#2962ff',
+            });
+            volumeSeries.priceScale().applyOptions({
+                scaleMargins: { top: 0.8, bottom: 0 },
             });
 
             window.addEventListener('resize', () => {
@@ -928,6 +1042,13 @@
 
             ws.onopen = () => {
                 setConnectionStatus(true);
+                pendingRequests.forEach((pending, requestId) => {
+                    const message = {
+                        ...pending.message,
+                        request_id: requestId
+                    };
+                    ws.send(JSON.stringify(message));
+                });
             };
 
             ws.onclose = () => {
@@ -972,6 +1093,10 @@
                 case 'STATE':
                     updateRoundState(data);
                     break;
+
+                case 'MARKET_HISTORY':
+                    updateCandleHistory(data.candles, data.candle_timeframes);
+                    break;
                     
                 case 'MARKET_UPDATE':
                     updateMarket(data);
@@ -984,6 +1109,7 @@
                     break;
                     
                 case 'ORDER_RESULT':
+                    completePendingRequest(data.request_id);
                     if (data.result.error) {
                         showToast(data.result.error, 'error');
                     } else {
@@ -1024,30 +1150,48 @@ asyncio.run(main())
         }
 
         function selectDashboard(data) {
-            const beginner = document.getElementById('beginnerDashboard');
             const advanced = document.getElementById('advancedDashboard');
-
-            if (dashboardTrack === 'beginner') {
-                beginner.hidden = false;
-                advanced.hidden = true;
-                document.getElementById('beginnerTeamName').textContent = data.team_name;
-                return;
-            }
-
-            beginner.hidden = true;
             advanced.hidden = false;
+            document.getElementById('beginnerDashboard').hidden = true;
+            const beginnerMode = dashboardTrack === 'beginner';
+            advanced.classList.toggle('beginner-mode', beginnerMode);
+            advanced.style.gridTemplateRows = beginnerMode ? '48px 1fr' : '';
+            document.getElementById('advancedTab').hidden = beginnerMode;
+            document.querySelector('.bottom-panel').hidden = beginnerMode;
+            document.getElementById('orderTypeGroup').hidden = beginnerMode;
+            document.getElementById('closeAll').hidden = beginnerMode;
+            document.getElementById('orderType').value = 'MARKET';
+            document.getElementById('priceGroup').style.display = 'none';
             if (!chartInitialized) {
                 initChart();
                 chartInitialized = true;
+            }
+            renderChartForAsset();
+            if (beginnerMode) {
+                document.querySelector('[data-content="advanced"]').hidden = true;
             }
         }
 
         function updateRoundState(data) {
             if (dashboardTrack === 'beginner') {
-                if (data.round) document.getElementById('beginnerRound').textContent = data.round;
-                if (data.state) {
-                    document.getElementById('beginnerRoundStatus').textContent =
-                        data.state === 'RUNNING' ? 'Trading live' : data.state.toLowerCase();
+                if (data.state) currentRoundState = data.state;
+                if (data.round) document.getElementById('roundName').textContent = data.round;
+                const controlsLocked = data.state !== 'RUNNING' || frozen;
+                ['quantity', 'btnBuy', 'btnSell', 'closePosition'].forEach(id => {
+                    document.getElementById(id).disabled = controlsLocked;
+                });
+                const lock = document.getElementById('roundLock');
+                lock.hidden = !controlsLocked;
+                if (frozen) {
+                    lock.textContent = 'Trading frozen — the team is locked by the exchange.';
+                } else if (data.state === 'PREPARED') {
+                    lock.textContent = 'Round prepared — waiting for the admin to start trading.';
+                } else if (data.state === 'PAUSED') {
+                    lock.textContent = 'Trading paused — waiting for the admin to resume.';
+                } else if (data.state === 'RUNNING') {
+                    lock.textContent = '';
+                } else {
+                    lock.textContent = 'Trading locked — waiting for the admin to start the round.';
                 }
                 return;
             }
@@ -1062,7 +1206,7 @@ asyncio.run(main())
                 currentRoundState = data.state;
                 const tradingEnabled = data.state === 'RUNNING';
                 const controlsLocked = !tradingEnabled || frozen;
-                ['orderType', 'quantity', 'price', 'btnBuy', 'btnSell'].forEach(id => {
+                ['orderType', 'quantity', 'price', 'btnBuy', 'btnSell', 'closePosition', 'closeAll'].forEach(id => {
                     document.getElementById(id).disabled = controlsLocked;
                 });
 
@@ -1083,15 +1227,23 @@ asyncio.run(main())
         }
 
         function updateMarket(data) {
+            if (data.candles) {
+                updateCandleHistory(data.candles, data.candle_timeframes);
+            }
+
             if (dashboardTrack === 'beginner') {
                 if (data.team_state) updateAccountMetrics(data.team_state);
+                if (data.team_state) {
+                    window.lastTeamState = data.team_state;
+                    updatePositions(data.team_state, data.prices);
+                    updateOpenOrders(data.team_state.open_orders || []);
+                }
                 return;
             }
 
             // Update watchlist and prices
             if (data.prices) {
                 updateWatchlist(data.prices);
-                updatePriceHistory(data.prices, data.time);
             }
 
             // Update order book
@@ -1101,9 +1253,14 @@ asyncio.run(main())
 
             // Update positions
             if (data.team_state) {
+                window.lastTeamState = data.team_state;
                 updateAccountMetrics(data.team_state);
                 updatePositions(data.team_state, data.prices);
+                updateOpenOrders(data.team_state.open_orders || []);
+                updateTradeHistory(data.team_state.trade_history || []);
             }
+
+            if (data.trade_tape) updateTradeTape(data.trade_tape);
 
             // Update time
             if (data.time !== undefined) {
@@ -1211,6 +1368,66 @@ asyncio.run(main())
             }
         }
 
+        function normalizeCandles(candles) {
+            if (!Array.isArray(candles)) return [];
+            return candles.map(candle => {
+                if (Array.isArray(candle)) {
+                    return {
+                        time: candle[0],
+                        open: Number(candle[1]),
+                        high: Number(candle[2]),
+                        low: Number(candle[3]),
+                        close: Number(candle[4]),
+                        volume: Number(candle[5] || 0)
+                    };
+                }
+                return {
+                    time: candle.time,
+                    open: Number(candle.open),
+                    high: Number(candle.high),
+                    low: Number(candle.low),
+                    close: Number(candle.close),
+                    volume: Number(candle.volume || 0)
+                };
+            }).filter(candle =>
+                candle.time !== undefined && Number.isFinite(candle.open) &&
+                Number.isFinite(candle.high) && Number.isFinite(candle.low) &&
+                Number.isFinite(candle.close)
+            );
+        }
+
+        function updateCandleHistory(candles, timeframes) {
+            if (timeframes) candleTimeframes = timeframes.map(Number);
+            if (!currentAsset && candles && Object.keys(candles).length) {
+                selectAsset(Object.keys(candles)[0]);
+            }
+            Object.entries(candles || {}).forEach(([asset, assetCandles]) => {
+                candleHistory[asset] = candleHistory[asset] || {};
+                Object.entries(assetCandles || {}).forEach(([timeframe, values]) => {
+                    candleHistory[asset][String(timeframe)] = normalizeCandles(values);
+                });
+            });
+            renderChartForAsset();
+        }
+
+        function renderChartForAsset() {
+            if (!currentAsset || !candleSeries || !volumeSeries) return;
+            const candles = candleHistory[currentAsset]?.[currentTimeframe] || [];
+            candleSeries.setData(candles.map(({ time, open, high, low, close }) =>
+                ({ time, open, high, low, close })
+            ));
+            volumeSeries.setData(candles.map(({ time, volume, open, close }) =>
+                ({ time, value: volume, color: close >= open ? '#08998180' : '#f2364580' })
+            ));
+            if (candles.length) {
+                const last = candles[candles.length - 1];
+                document.getElementById('chartOpen').textContent = last.open.toFixed(2);
+                document.getElementById('chartHigh').textContent = last.high.toFixed(2);
+                document.getElementById('chartLow').textContent = last.low.toFixed(2);
+                document.getElementById('chartClose').textContent = last.close.toFixed(2);
+            }
+        }
+
         function selectAsset(asset) {
             currentAsset = asset;
             
@@ -1220,10 +1437,8 @@ asyncio.run(main())
             
             document.getElementById('chartAssetName').textContent = marketSymbols[asset] || asset;
             
-            // Reset chart
-            if (priceHistory[asset] && candleSeries) {
-                candleSeries.setData(priceHistory[asset]);
-            }
+            renderChartForAsset();
+            rebuildPriceLines();
         }
 
         function updateOrderBook(marketData) {
@@ -1252,45 +1467,197 @@ asyncio.run(main())
         }
 
         function updateAccountMetrics(state) {
-            const accountValue = dashboardTrack === 'beginner'
-                ? document.getElementById('beginnerAccountValue')
-                : document.getElementById('accountValue');
+            const accountValue = document.getElementById('accountValue');
             accountValue.textContent = `$${state.total_value.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
-            if (dashboardTrack === 'beginner') return;
 
             document.getElementById('cash').textContent = `$${state.cash.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
             
-            const pnl = state.total_value - 100000;
+            const pnl = state.total_pnl ?? (state.total_value - 100000);
             const pnlEl = document.getElementById('pnl');
             pnlEl.textContent = `${pnl >= 0 ? '+' : ''}$${pnl.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
             pnlEl.className = `metric-value ${pnl >= 0 ? 'positive' : 'negative'}`;
         }
 
         function updatePositions(state, prices) {
+            window.lastTeamState = state;
             const tbody = document.getElementById('positionsBody');
             const positions = state.positions || {};
 
             if (Object.keys(positions).length === 0) {
                 tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: #787b86; padding: 24px;">No positions</td></tr>';
+                document.getElementById('positionSummary').textContent =
+                    'No position for this asset.';
+                rebuildPriceLines();
                 return;
             }
 
             tbody.innerHTML = Object.entries(positions).map(([asset, pos]) => {
-                const pnl = pos.market_value - (pos.quantity * pos.avg_cost);
+                const average = pos.average_entry_price ?? pos.avg_cost ?? 0;
+                const pnl = pos.unrealised_pnl ?? pos.pnl ??
+                    (pos.market_value - (pos.quantity * average));
                 const pnlClass = pnl >= 0 ? 'positive' : 'negative';
                 return `
                     <tr>
                         <td><strong>${asset}</strong></td>
                         <td>${pos.quantity}</td>
-                        <td>$${pos.avg_cost.toFixed(2)}</td>
-                        <td>$${(pos.market_value / pos.quantity).toFixed(2)}</td>
+                        <td>$${Number(average).toFixed(2)}</td>
+                        <td>$${Number(pos.market_value / pos.quantity).toFixed(2)}</td>
                         <td class="${pnlClass}">$${pnl.toFixed(2)}</td>
                     </tr>
                 `;
             }).join('');
+            const currentPosition = positions[currentAsset];
+            const summary = document.getElementById('positionSummary');
+            if (currentPosition) {
+                const average = currentPosition.average_entry_price ?? currentPosition.avg_cost ?? 0;
+                const pnl = currentPosition.unrealised_pnl ?? currentPosition.pnl ?? 0;
+                summary.innerHTML =
+                    `<strong>${currentAsset}</strong> · Qty ${currentPosition.quantity} · ` +
+                    `Avg $${Number(average).toFixed(2)} · P&L $${Number(pnl).toFixed(2)}`;
+            } else {
+                summary.textContent = 'No position for this asset.';
+            }
+            rebuildPriceLines();
         }
 
-        function submitOrder(side) {
+        function normalizeOpenOrders(orders) {
+            if (Array.isArray(orders)) return orders;
+            if (orders && typeof orders === 'object') return Object.values(orders);
+            return [];
+        }
+
+        function updateOpenOrders(orders) {
+            openOrders = normalizeOpenOrders(orders);
+            const tbody = document.getElementById('openOrdersBody');
+            if (!openOrders.length) {
+                tbody.innerHTML =
+                    '<tr><td colspan="5" style="text-align:center;color:#787b86;">No open orders</td></tr>';
+            } else {
+                tbody.innerHTML = openOrders.map(order => `
+                    <tr>
+                        <td>${order.asset}</td>
+                        <td>${order.side}</td>
+                        <td>${order.quantity}</td>
+                        <td>$${Number(order.price || 0).toFixed(2)}</td>
+                        <td><button type="button" data-cancel-order="${order.order_id || order.id}">Cancel</button></td>
+                    </tr>
+                `).join('');
+                tbody.querySelectorAll('[data-cancel-order]').forEach(button => {
+                    button.addEventListener('click', () => cancelOrder(button.dataset.cancelOrder, button));
+                });
+            }
+            rebuildPriceLines();
+        }
+
+        function updateTradeHistory(trades) {
+            const tbody = document.getElementById('tradeHistoryBody');
+            const fills = Array.isArray(trades) ? trades : Object.values(trades || {});
+            if (!fills.length) {
+                tbody.innerHTML =
+                    '<tr><td colspan="5" style="text-align:center;color:#787b86;">No trades</td></tr>';
+                return;
+            }
+            tbody.innerHTML = fills.slice(-50).reverse().map(fill => {
+                const side = fill.side ??
+                    (fill.buyer_id === teamId ? 'BUY' : 'SELL');
+                return `
+                <tr>
+                    <td>${fill.asset}</td>
+                    <td>${side}</td>
+                    <td>${fill.quantity}</td>
+                    <td>$${Number(fill.price || 0).toFixed(2)}</td>
+                    <td>${fill.time ?? fill.timestamp ?? '-'}</td>
+                </tr>
+            `}).join('');
+        }
+
+        function updateTradeTape(trades) {
+            const tape = document.getElementById('tradesList');
+            const fills = Array.isArray(trades) ? trades : Object.values(trades || {});
+            tape.innerHTML = fills.slice(-50).reverse().map(fill => {
+                const side = fill.side;
+                const sideClass = side === 'BUY' ? 'bid' :
+                    (side === 'SELL' ? 'ask' : '');
+                return `
+                <div class="book-row">
+                    <div class="book-price ${sideClass}">$${Number(fill.price || 0).toFixed(2)}</div>
+                    <div class="book-qty">${fill.quantity}</div>
+                    <div class="book-total">${fill.time ?? fill.timestamp ?? '-'}</div>
+                </div>
+            `}).join('');
+        }
+
+        function rebuildPriceLines() {
+            if (!candleSeries) return;
+            priceLines.forEach(line => candleSeries.removePriceLine(line));
+            priceLines = [];
+            if (!currentAsset) return;
+
+            const state = window.lastTeamState;
+            const position = state?.positions?.[currentAsset];
+            const average = position?.average_entry_price ?? position?.avg_cost;
+            if (average !== undefined) {
+                priceLines.push(candleSeries.createPriceLine({
+                    price: Number(average),
+                    color: '#2962ff',
+                    lineWidth: 2,
+                    title: 'AVG',
+                }));
+            }
+            normalizeOpenOrders(openOrders).forEach(order => {
+                if (order.asset === currentAsset && order.price !== undefined) {
+                    priceLines.push(candleSeries.createPriceLine({
+                        price: Number(order.price),
+                        color: order.side === 'BUY' ? '#089981' : '#f23645',
+                        lineWidth: 1,
+                        title: `${order.side} ${order.quantity}`,
+                    }));
+                }
+            });
+        }
+
+        function completePendingRequest(requestId) {
+            if (!requestId) return;
+            const pending = pendingRequests.get(requestId);
+            if (pending) pending.control.disabled = false;
+            pendingRequests.delete(requestId);
+        }
+
+        function sendPendingMessage(message, control) {
+            const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            message.request_id = requestId;
+            pendingRequests.set(requestId, { control, message });
+            control.disabled = true;
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify(message));
+            }
+            setTimeout(() => completePendingRequest(requestId), 10000);
+        }
+
+        function cancelOrder(orderId, control) {
+            if (!orderId) return;
+            sendPendingMessage({
+                type: 'CANCEL_ORDER',
+                order_id: orderId
+            }, control);
+        }
+
+        function closePosition(control) {
+            if (!currentAsset) {
+                showToast('Select an asset first', 'error');
+                return;
+            }
+            sendPendingMessage({
+                type: 'CLOSE_POSITION',
+                asset: currentAsset
+            }, control);
+        }
+
+        function closeAll(control) {
+            sendPendingMessage({ type: 'CLOSE_ALL' }, control);
+        }
+
+        function submitOrder(side, control) {
             if (currentRoundState !== 'RUNNING') {
                 showToast('Trading is locked until the admin starts the round.', 'error');
                 return;
@@ -1306,7 +1673,9 @@ asyncio.run(main())
                 return;
             }
 
-            const orderType = document.getElementById('orderType').value;
+            const orderType = dashboardTrack === 'beginner'
+                ? 'MARKET'
+                : document.getElementById('orderType').value;
             const quantity = parseInt(document.getElementById('quantity').value);
             const price = orderType === 'LIMIT' ? parseFloat(document.getElementById('price').value) : null;
 
@@ -1331,7 +1700,7 @@ asyncio.run(main())
                 }
             };
 
-            ws.send(JSON.stringify(order));
+            sendPendingMessage(order, control);
         }
 
         function showToast(message, type = 'success') {
@@ -1372,8 +1741,22 @@ asyncio.run(main())
                     e.target.value === 'MARKET' ? 'none' : 'block';
             });
 
-            document.getElementById('btnBuy').addEventListener('click', () => submitOrder('BUY'));
-            document.getElementById('btnSell').addEventListener('click', () => submitOrder('SELL'));
+            document.getElementById('btnBuy').addEventListener('click', (event) =>
+                submitOrder('BUY', event.currentTarget));
+            document.getElementById('btnSell').addEventListener('click', (event) =>
+                submitOrder('SELL', event.currentTarget));
+            document.getElementById('closePosition').addEventListener('click', (event) =>
+                closePosition(event.currentTarget));
+            document.getElementById('closeAll').addEventListener('click', (event) =>
+                closeAll(event.currentTarget));
+            document.querySelectorAll('.timeframe-button').forEach(button => {
+                button.addEventListener('click', () => {
+                    currentTimeframe = button.dataset.timeframe;
+                    document.querySelectorAll('.timeframe-button').forEach(item =>
+                        item.classList.toggle('active', item === button));
+                    renderChartForAsset();
+                });
+            });
             document.getElementById('saveBotCode').addEventListener('click', () => {
                 localStorage.setItem('vyronAdvancedBotCode', document.getElementById('botCode').value);
                 showToast('Advanced bot template saved', 'success');

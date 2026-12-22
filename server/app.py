@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import math
 import secrets
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import quote
 from typing import Dict, List, Set, Optional
@@ -173,6 +174,72 @@ class TeamInfo:
     token: str
 
 
+class CandleStore:
+    """In-memory OHLCV history for the active round."""
+
+    TIMEFRAMES = (1, 5, 15, 60)
+    MAX_CANDLES = 500
+
+    def __init__(self, assets=None):
+        self._candles = {
+            asset: {str(tf): [] for tf in self.TIMEFRAMES}
+            for asset in (assets or [])
+        }
+
+    def update(
+        self,
+        timestamp: float,
+        prices: Dict[str, float],
+        fills: List[Dict]
+    ):
+        fill_volumes = {asset: 0 for asset in prices}
+        for fill in fills:
+            asset = fill.get('asset')
+            if asset in fill_volumes:
+                try:
+                    fill_volumes[asset] += float(fill.get('quantity', 0))
+                except (TypeError, ValueError):
+                    pass
+
+        for asset, price in prices.items():
+            asset_candles = self._candles.setdefault(
+                asset,
+                {str(tf): [] for tf in self.TIMEFRAMES}
+            )
+            try:
+                close = float(price)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(close) or close <= 0:
+                continue
+
+            for timeframe in self.TIMEFRAMES:
+                bucket = int(float(timestamp) // timeframe) * timeframe
+                candles = asset_candles[str(timeframe)]
+                if candles and candles[-1][0] == bucket:
+                    candle = candles[-1]
+                    candle[2] = max(candle[2], close)
+                    candle[3] = min(candle[3], close)
+                    candle[4] = close
+                    candle[5] += fill_volumes[asset]
+                elif not candles or candles[-1][0] < bucket:
+                    candles.append([
+                        bucket, close, close, close, close,
+                        fill_volumes[asset]
+                    ])
+                    if len(candles) > self.MAX_CANDLES:
+                        del candles[:-self.MAX_CANDLES]
+
+    def snapshot(self) -> Dict:
+        return {
+            asset: {
+                str(tf): [list(candle) for candle in candles[str(tf)]]
+                for tf in self.TIMEFRAMES
+            }
+            for asset, candles in self._candles.items()
+        }
+
+
 class ExchangeServer:
     """Main exchange server"""
     
@@ -220,6 +287,13 @@ class ExchangeServer:
         self.rate_limits: Dict[str, list] = {}  # team_id -> [timestamps]
         self.high_frequency_rate_limits: Dict[str, list] = {}
         self.frozen_teams: Set[str] = set()
+
+        # Server-side action serialization and duplicate request handling
+        self.operation_lock = asyncio.Lock()
+        self.request_cache: Dict[str, OrderedDict] = {}
+        self.candle_store: Optional[CandleStore] = None
+        self.live_market_status = "simulation"
+        self.seen_fill_ids: Set[str] = set()
         
         # Event loop
         self.loop_task: Optional[asyncio.Task] = None
@@ -359,10 +433,18 @@ class ExchangeServer:
             
         config = create_round_config(round_name)
         self.last_error = None
-        initial_prices = await fetch_live_prices(config['assets']) if self.live_markets else None
+        initial_prices = None
+        self.live_market_status = "simulation"
+        if self.live_markets:
+            try:
+                initial_prices = await fetch_live_prices(config['assets'])
+                self.live_market_status = "live"
+            except RuntimeError:
+                initial_prices = None
         
         # Create engine
         self.engine = MatchingEngine(config['assets'])
+        self.engine.register_house_market_maker()
         
         # Register teams
         for team_id in self.teams:
@@ -392,6 +474,9 @@ class ExchangeServer:
         self.peak_values = {team_id: 100000.0 for team_id in self.teams}
         self.worst_drawdowns = {team_id: 0.0 for team_id in self.teams}
         self.frozen_teams = set()
+        self.candle_store = CandleStore(config['assets'])
+        self.seen_fill_ids = set()
+        self.request_cache = {}
         
         await self._broadcast_state()
         
@@ -466,6 +551,10 @@ class ExchangeServer:
         self.engine = None
         self.simulator = None
         self.robots = None
+        self.candle_store = None
+        self.live_market_status = "simulation"
+        self.seen_fill_ids = set()
+        self.request_cache = {}
         
         await self._broadcast_state()
         
@@ -478,10 +567,14 @@ class ExchangeServer:
                 tick_start = time.time()
                 
                 # Advance simulator
-                live_prices = (
-                    await fetch_live_prices(self.simulator.assets)
-                    if self.live_markets else None
-                )
+                live_prices = None
+                self.live_market_status = "simulation"
+                if self.live_markets:
+                    try:
+                        live_prices = await fetch_live_prices(self.simulator.assets)
+                        self.live_market_status = "live"
+                    except RuntimeError:
+                        live_prices = None
                 sim_state = self.simulator.tick(live_prices)
                 
                 # Get robot orders
@@ -499,6 +592,15 @@ class ExchangeServer:
                 
                 # Check freeze conditions
                 await self._check_freeze_conditions(sim_state['prices'])
+
+                # Keep house liquidity available for every asset.
+                for asset, mid_price in sim_state['prices'].items():
+                    self.engine.ensure_market_liquidity(
+                        asset,
+                        mid_price,
+                        spread=0.01,
+                        quantity=1_000_000
+                    )
                 
                 # Broadcast market update
                 await self._broadcast_market_update(sim_state)
@@ -555,61 +657,169 @@ class ExchangeServer:
         self,
         team_id: str,
         order_data: Dict,
-        high_frequency: bool = False
+        high_frequency: bool = False,
+        request_id=None
     ) -> Dict:
         """Handle order submission from team"""
-        # Check if frozen
-        if team_id in self.frozen_teams:
-            return {"error": "Team is frozen due to drawdown"}
-        
-        # Check round state
-        if self.round_state != "RUNNING":
-            return {"error": "Round not running"}
+        async with self.operation_lock:
+            cached = self._cached_request(team_id, request_id)
+            if cached is not None:
+                return cached
 
-        if high_frequency and self.teams[team_id].track != 'advanced':
-            return {"error": "High-frequency trading is advanced-only"}
-        
-        # Advanced teams get a high-frequency allowance; all other order paths
-        # retain the standard 5 orders/second limit.
-        now = time.time()
-        limits = (
-            self.high_frequency_rate_limits
-            if high_frequency else self.rate_limits
-        )
-        limit = 50 if high_frequency else 5
-        if team_id not in limits:
-            limits[team_id] = []
-        
-        # Remove old timestamps
-        limits[team_id] = [t for t in limits[team_id] if now - t < 1.0]
-        
-        if len(limits[team_id]) >= limit:
-            return {"error": f"Rate limit exceeded ({limit} orders/second)"}
-        
-        limits[team_id].append(now)
-        
-        # Submit order
+            if team_id in self.frozen_teams:
+                result = {"error": "Team is frozen due to drawdown"}
+            elif self.round_state != "RUNNING":
+                result = {"error": "Round not running"}
+            elif high_frequency and self.teams[team_id].track != 'advanced':
+                result = {"error": "High-frequency trading is advanced-only"}
+            else:
+                order_type = order_data.get('order_type')
+                if self.teams[team_id].track != 'advanced' and order_type != 'MARKET':
+                    result = {"error": "Beginner teams may submit MARKET orders only"}
+                elif (self.teams[team_id].track == 'advanced'
+                      and order_type not in ('LIMIT', 'MARKET')):
+                    result = {"error": "Advanced teams may submit LIMIT or MARKET orders"}
+                else:
+                    now = time.time()
+                    limits = (
+                        self.high_frequency_rate_limits
+                        if high_frequency else self.rate_limits
+                    )
+                    limit = 50 if high_frequency else 5
+                    limits.setdefault(team_id, [])
+                    limits[team_id] = [
+                        t for t in limits[team_id] if now - t < 1.0
+                    ]
+                    if len(limits[team_id]) >= limit:
+                        result = {
+                            "error": f"Rate limit exceeded ({limit} orders/second)"
+                        }
+                    else:
+                        limits[team_id].append(now)
+                        try:
+                            result = self.engine.submit_order(
+                                team_id=team_id,
+                                asset=order_data['asset'],
+                                side=order_data['side'],
+                                order_type=order_type,
+                                quantity=order_data['quantity'],
+                                price=order_data.get('price')
+                            )
+                        except Exception as e:
+                            result = {"error": str(e)}
+
+            self._cache_request(team_id, request_id, result)
+
+        if result.get('fills'):
+            await self._send_to_team(team_id, {
+                "type": "FILLS",
+                "fills": result['fills']
+            })
+        return result
+
+    def _cached_request(self, team_id: str, request_id) -> Optional[Dict]:
+        if request_id is None:
+            return None
         try:
-            result = self.engine.submit_order(
-                team_id=team_id,
-                asset=order_data['asset'],
-                side=order_data['side'],
-                order_type=order_data['order_type'],
-                quantity=order_data['quantity'],
-                price=order_data.get('price')
-            )
-            
-            # Broadcast fill to team
-            if result.get('fills'):
-                await self._send_to_team(team_id, {
-                    "type": "FILLS",
-                    "fills": result['fills']
-                })
-            
+            hash(request_id)
+        except TypeError:
+            return None
+        cache = self.request_cache.get(team_id)
+        if cache is not None and request_id in cache:
+            cache.move_to_end(request_id)
+            return cache[request_id]
+        return None
+
+    def _cache_request(self, team_id: str, request_id, result: Dict):
+        if request_id is None:
+            return
+        try:
+            hash(request_id)
+        except TypeError:
+            return
+        cache = self.request_cache.setdefault(team_id, OrderedDict())
+        cache[request_id] = result
+        cache.move_to_end(request_id)
+        while len(cache) > 1000:
+            cache.popitem(last=False)
+
+    async def handle_cancel(
+        self,
+        team_id: str,
+        order_id: str,
+        request_id=None
+    ) -> Dict:
+        async with self.operation_lock:
+            cached = self._cached_request(team_id, request_id)
+            if cached is not None:
+                return cached
+            if team_id in self.frozen_teams:
+                result = {"error": "Team is frozen due to drawdown"}
+            elif self.round_state != "RUNNING":
+                result = {"error": "Round not running"}
+            elif self.teams[team_id].track != 'advanced':
+                result = {"error": "Order cancellation is advanced-only"}
+            else:
+                result = {
+                    "cancelled": self.engine.cancel_order(team_id, order_id)
+                }
+            self._cache_request(team_id, request_id, result)
             return result
-            
-        except Exception as e:
-            return {"error": str(e)}
+
+    async def handle_close_position(
+        self,
+        team_id: str,
+        asset: str,
+        request_id=None
+    ) -> Dict:
+        async with self.operation_lock:
+            cached = self._cached_request(team_id, request_id)
+            if cached is not None:
+                return cached
+            if team_id in self.frozen_teams:
+                result = {"error": "Team is frozen due to drawdown"}
+            elif self.round_state != "RUNNING":
+                result = {"error": "Round not running"}
+            else:
+                if self.simulator:
+                    prices = self.simulator.get_reference_prices()
+                    if asset in prices:
+                        self.engine.ensure_market_liquidity(
+                            asset,
+                            prices[asset],
+                            spread=0.01,
+                            quantity=1_000_000
+                        )
+                result = self.engine.close_position(team_id, asset)
+            self._cache_request(team_id, request_id, result)
+            return result
+
+    async def handle_close_all(
+        self,
+        team_id: str,
+        request_id=None
+    ) -> Dict:
+        async with self.operation_lock:
+            cached = self._cached_request(team_id, request_id)
+            if cached is not None:
+                return cached
+            if team_id in self.frozen_teams:
+                result = {"error": "Team is frozen due to drawdown"}
+            elif self.round_state != "RUNNING":
+                result = {"error": "Round not running"}
+            else:
+                if self.simulator:
+                    prices = self.simulator.get_reference_prices()
+                    for asset, price in prices.items():
+                        self.engine.ensure_market_liquidity(
+                            asset,
+                            price,
+                            spread=0.01,
+                            quantity=1_000_000
+                        )
+                result = self.engine.close_all(team_id)
+            self._cache_request(team_id, request_id, result)
+            return result
     
     async def _calculate_scores(self):
         """Calculate final scores for the round"""
@@ -677,13 +887,43 @@ class ExchangeServer:
     async def _broadcast_market_update(self, sim_state: Dict):
         """Broadcast market data"""
         market_data = self.engine.get_market_data()
+        recent_fills = self.engine.get_recent_fills()
+        normalized_fills = []
+        new_fills = []
+        for fill in recent_fills:
+            normalized = fill if isinstance(fill, dict) else asdict(fill)
+            normalized_fills.append(normalized)
+            fill_id = normalized.get('fill_id')
+            if fill_id is None:
+                fill_id = (
+                    normalized.get('timestamp'),
+                    normalized.get('asset'),
+                    normalized.get('buyer_id'),
+                    normalized.get('seller_id'),
+                    normalized.get('quantity'),
+                    normalized.get('price')
+                )
+            if fill_id not in self.seen_fill_ids:
+                self.seen_fill_ids.add(fill_id)
+                new_fills.append(normalized)
+
+        if self.candle_store:
+            self.candle_store.update(
+                sim_state['time'],
+                sim_state['prices'],
+                new_fills
+            )
         
         message = {
             "type": "MARKET_UPDATE",
             "time": sim_state['time'],
             "prices": sim_state['prices'],
             "market_data": market_data,
-            "events": sim_state.get('events', [])
+            "events": sim_state.get('events', []),
+            "candles": self.candle_store.snapshot() if self.candle_store else {},
+            "candle_timeframes": [1, 5, 15, 60],
+            "trade_tape": normalized_fills,
+            "live_market_status": self.live_market_status
         }
         
         # Send to all teams with their position
@@ -726,6 +966,14 @@ class ExchangeServer:
                 await self.connections[team_id].send_json(message)
             except:
                 pass
+
+    async def _send_market_history(self, ws: web.WebSocketResponse, time_value):
+        await ws.send_json({
+            "type": "MARKET_HISTORY",
+            "candles": self.candle_store.snapshot() if self.candle_store else {},
+            "candle_timeframes": [1, 5, 15, 60],
+            "time": time_value
+        })
 
 
 # Create app instance
@@ -896,15 +1144,27 @@ async def handle_websocket_team(request):
         "track": server.teams[team_id].track
     })
     await ws.send_json(server.get_state())
+    await server._send_market_history(
+        ws,
+        server.simulator.current_time if server.simulator else 0
+    )
     
     try:
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
                 data = json.loads(msg.data)
+                request_id = data.get('request_id')
                 
                 if data['type'] == 'ORDER':
-                    result = await server.handle_order(team_id, data['order'])
-                    await ws.send_json({"type": "ORDER_RESULT", "result": result})
+                    result = await server.handle_order(
+                        team_id,
+                        data['order'],
+                        request_id=request_id
+                    )
+                    response = {"type": "ORDER_RESULT", "result": result}
+                    if request_id is not None:
+                        response["request_id"] = request_id
+                    await ws.send_json(response)
                 elif data['type'] == 'HF_ORDER':
                     if server.teams[team_id].track != 'advanced':
                         result = {"error": "High-frequency trading is advanced-only"}
@@ -912,14 +1172,47 @@ async def handle_websocket_team(request):
                         result = await server.handle_order(
                             team_id,
                             data['order'],
-                            high_frequency=True
+                            high_frequency=True,
+                            request_id=request_id
                         )
-                    await ws.send_json({"type": "ORDER_RESULT", "result": result})
+                    response = {"type": "ORDER_RESULT", "result": result}
+                    if request_id is not None:
+                        response["request_id"] = request_id
+                    await ws.send_json(response)
+                elif data['type'] == 'CANCEL_ORDER':
+                    result = await server.handle_cancel(
+                        team_id,
+                        data['order_id'],
+                        request_id=request_id
+                    )
+                    response = {"type": "ORDER_RESULT", "result": result}
+                    if request_id is not None:
+                        response["request_id"] = request_id
+                    await ws.send_json(response)
+                elif data['type'] == 'CLOSE_POSITION':
+                    result = await server.handle_close_position(
+                        team_id,
+                        data['asset'],
+                        request_id=request_id
+                    )
+                    response = {"type": "ORDER_RESULT", "result": result}
+                    if request_id is not None:
+                        response["request_id"] = request_id
+                    await ws.send_json(response)
+                elif data['type'] == 'CLOSE_ALL':
+                    result = await server.handle_close_all(
+                        team_id,
+                        request_id=request_id
+                    )
+                    response = {"type": "ORDER_RESULT", "result": result}
+                    if request_id is not None:
+                        response["request_id"] = request_id
+                    await ws.send_json(response)
                     
             elif msg.type == WSMsgType.ERROR:
                 print(f'WS error: {ws.exception()}')
     finally:
-        if team_id in server.connections:
+        if server.connections.get(team_id) is ws:
             del server.connections[team_id]
         print(f"Team {team_id} disconnected")
     
@@ -970,7 +1263,8 @@ async def handle_websocket_admin(request):
                     await ws.send_json({"type": "ERROR", "error": str(e)})
                     
     finally:
-        server.admin_ws = None
+        if server.admin_ws is ws:
+            server.admin_ws = None
         print("Admin disconnected")
     
     return ws
