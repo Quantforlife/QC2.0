@@ -136,9 +136,10 @@ class ExchangeServer:
                 team_id = row['team_id']
                 team_name = row['team_name']
                 track = row.get('track', 'advanced').lower()
-                
-                # Generate token from secret + team_id
-                token = self._generate_token(team_id)
+                login_code = row.get('login_code', '').strip()
+                token = login_code or self._generate_token(team_id)
+                if not token or token in self.team_tokens:
+                    raise ValueError(f"Duplicate or missing login code for team {team_id}")
                 
                 team = TeamInfo(
                     team_id=team_id,
@@ -158,10 +159,12 @@ class ExchangeServer:
 
     def verify_team_token(self, token: str) -> Optional[str]:
         """Return the team for a valid token using constant-time comparison."""
-        if not isinstance(token, str) or len(token) != 32:
+        if not isinstance(token, str) or not token.strip():
             return None
+        candidate = token.strip()
         for stored_token, team_id in self.team_tokens.items():
-            if secrets.compare_digest(stored_token, token):
+            if (secrets.compare_digest(stored_token, candidate)
+                    or secrets.compare_digest(stored_token, candidate.upper())):
                 return team_id
         return None
 
@@ -904,7 +907,6 @@ def main():
     missing = [
         name for name, value in (
             ('VYRON_ADMIN_TOKEN', admin_token),
-            ('VYRON_SEED', seed),
             ('VYRON_TEAMS', teams_csv),
         )
         if not value

@@ -35,17 +35,8 @@ def main() -> int:
 
     seed = os.getenv('VYRON_SEED')
     admin_token = os.getenv('VYRON_ADMIN_TOKEN')
-    missing = [
-        name for name, value in (
-            ('VYRON_SEED', seed),
-            ('VYRON_ADMIN_TOKEN', admin_token),
-        )
-        if not value
-    ]
-    if missing:
-        raise SystemExit(
-            f"Missing required environment variable(s): {', '.join(missing)}"
-        )
+    if not admin_token:
+        raise SystemExit("Missing required environment variable: VYRON_ADMIN_TOKEN")
 
     teams_path = Path(args.teams)
     output_path = Path(args.output)
@@ -62,6 +53,12 @@ def main() -> int:
             )
         teams = list(reader)
 
+    if any(not team.get('login_code', '').strip() for team in teams) and not seed:
+        raise SystemExit(
+            "Missing required environment variable: VYRON_SEED "
+            "(needed for teams without login_code)"
+        )
+
     base_url = args.base_url.rstrip('/')
     with output_path.open('w', newline='', encoding='utf-8') as output:
         writer = csv.writer(output, lineterminator='\n')
@@ -70,7 +67,7 @@ def main() -> int:
         ])
         for team in teams:
             team_id = team['team_id'].strip()
-            token = generate_token(seed, team_id)
+            token = team.get('login_code', '').strip() or generate_token(seed, team_id)
             writer.writerow([
                 'team',
                 team_id,

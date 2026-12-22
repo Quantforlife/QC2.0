@@ -41,9 +41,9 @@ The repository includes `config/teams.csv`. Update it before deployment with
 the final roster:
 
 ```csv
-team_id,team_name,track
-T001,Alpha Traders,advanced
-T002,Beta Bulls,beginner
+team_id,team_name,track,login_code
+T001,Alpha Traders,advanced,T001
+T002,Beta Bulls,beginner,T002
 ```
 
 `team_id` must be unique. `track` should be `beginner` or `advanced`.
@@ -78,25 +78,17 @@ without exposing the seed.
 
 ## 5. Generate team links
 
-The server derives each token as:
+Use the admin console's **Download Login CSV** button. It generates the
+credentials directly from `config/teams.csv`, including the easy `login_code`
+for each team. The team link is:
 
 ```text
-SHA256(VYRON_SEED + ":" + team_id), first 32 hexadecimal characters
+https://YOUR-SERVICE.onrender.com/#t=T001
 ```
 
-Generate a link:
-
-```bash
-python - <<'PY'
-import hashlib
-seed = "YOUR_STABLE_SEED"
-team_id = "T001"
-token = hashlib.sha256(f"{seed}:{team_id}".encode()).hexdigest()[:32]
-print(f"https://YOUR-SERVICE.onrender.com/#t={token}")
-PY
-```
-
-Use the exact deployed `VYRON_SEED`. Do not print or commit real team links.
+For a team with `login_code=T001`, the team can enter `T001` directly on the
+login page. The server verifies it against the roster before creating a
+session.
 
 The fragment (`#t=...`) is handled by the browser and is not sent to Render.
 The team interface validates the token through a login endpoint, sets an

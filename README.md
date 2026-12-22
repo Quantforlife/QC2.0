@@ -41,7 +41,7 @@ The server listens on `http://localhost:8000` by default.
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
 | `VYRON_ADMIN_TOKEN` | Yes | None | Authenticates the admin WebSocket |
-| `VYRON_SEED` | Yes | None | Deterministically derives team tokens |
+| `VYRON_SEED` | No | None | Derives fallback tokens when login_code is omitted |
 | `VYRON_TEAMS` | Yes | None | CSV roster path |
 | `VYRON_LIVE_MARKETS` | No | `true` | Use live Binance prices for A-D |
 | `HOST` | No | `0.0.0.0` | Bind address |
@@ -52,17 +52,17 @@ roster cannot be found. Never commit real secrets or a `.env` file.
 
 ## Team roster
 
-The CSV must contain `team_id`, `team_name`, and `track` columns:
+The CSV must contain `team_id`, `team_name`, `track`, and `login_code` columns:
 
 ```csv
-team_id,team_name,track
-T001,Alpha Traders,advanced
-T002,Beta Bulls,beginner
+team_id,team_name,track,login_code
+T001,Alpha Traders,advanced,T001
+T002,Beta Bulls,beginner,T002
 ```
 
-Team tokens are SHA-256-derived from `VYRON_SEED` and `team_id`. Keep
-`VYRON_SEED` stable for the entire event; changing it invalidates every team
-token.
+Team login codes are read from `config/teams.csv` and validated against the
+server's roster. If `login_code` is omitted, the server falls back to the
+SHA-256-derived token from `VYRON_SEED` and `team_id`.
 
 ## Routes
 
@@ -106,6 +106,10 @@ python scripts/generate_credentials.py \
 The generated `config/login_credentials.csv` is ignored by Git. The CSV
 contains `role`, `team_id`, `team_name`, `track`, `login_token`, and
 `login_link`. The admin row uses `VYRON_ADMIN_TOKEN`.
+
+The generated `ADMIN_LOGIN.md` is also ignored by Git. It contains the admin
+dashboard URL and admin token. Use the admin dashboard login form to access
+the control center.
 
 ## Validation
 

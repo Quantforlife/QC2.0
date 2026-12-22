@@ -672,10 +672,10 @@
                     <form id="teamLogin" style="width:min(420px,100%);padding:32px;background:#1e222d;border:1px solid #2a2e39;border-radius:10px;">
                         <h1 style="margin-bottom:8px;color:#d1d4dc;font-size:24px;">Team login</h1>
                         <p style="margin-bottom:24px;color:#787b86;line-height:1.5;">
-                            Enter your team link or team token.
+                            Enter your team link or easy team login code.
                         </p>
                         <label for="teamCredential" style="display:block;margin-bottom:8px;color:#d1d4dc;font-size:13px;">
-                            Team link or token
+                            Team link or login code
                         </label>
                         <input id="teamCredential" type="text" autocomplete="off" autofocus
                             style="width:100%;padding:12px;margin-bottom:12px;background:#131722;border:1px solid #2a2e39;border-radius:6px;color:#d1d4dc;font-size:14px;">
@@ -686,6 +686,10 @@
                             style="width:100%;padding:12px;background:#2962ff;border:0;border-radius:6px;color:#fff;font-size:14px;font-weight:600;cursor:pointer;">
                             Log in
                         </button>
+                        <a href="/admin" target="_blank" rel="noopener"
+                            style="display:block;margin-top:16px;text-align:center;color:#2962ff;font-size:13px;text-decoration:none;">
+                            Open admin dashboard
+                        </a>
                     </form>
                 </main>`;
 
@@ -713,7 +717,8 @@
                 // A bare token is valid input.
             }
 
-            if (!/^[0-9a-f]{32}$/i.test(teamToken)) {
+            teamToken = teamToken.toUpperCase();
+            if (!/^[A-Z0-9-]{3,64}$/.test(teamToken)) {
                 showLogin('The team link or token is invalid.');
                 return;
             }
