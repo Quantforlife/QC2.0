@@ -356,7 +356,9 @@ def create_round_config(round_name: str) -> Dict:
             "description": "Final Chaos - everything at once"
         }
     }
-    config = configs.get(round_name, configs["P"])
+    if round_name not in configs:
+        raise ValueError(f"Unknown round: {round_name}")
+    config = configs[round_name]
     config["market_symbols"] = {
         asset: MARKET_SYMBOLS[asset] for asset in config["assets"]
     }

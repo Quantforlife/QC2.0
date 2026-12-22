@@ -30,42 +30,139 @@ from engine.robots import RobotManager
 LIVE_MARKET_SYMBOLS = MARKET_SYMBOLS
 
 
-async def fetch_live_prices(assets):
-    """Fetch current Binance prices for the configured exchange assets."""
+def _validate_live_prices(prices: Dict[str, float], assets) -> Dict[str, float]:
+    """Validate a provider response and return only requested assets."""
+    validated = {}
+    for asset in assets:
+        try:
+            price = float(prices[asset])
+        except (KeyError, TypeError, ValueError):
+            raise RuntimeError(f"Live market data missing {asset}")
+        if not math.isfinite(price) or price <= 0:
+            raise RuntimeError(f"Live market data has an invalid price for {asset}")
+        validated[asset] = price
+    return validated
+
+
+async def _fetch_binance(session, assets, base_url: str) -> Dict[str, float]:
     symbols = [LIVE_MARKET_SYMBOLS[asset] for asset in assets]
-    timeout = aiohttp.ClientTimeout(total=5)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        query = quote(json.dumps(symbols, separators=(',', ':')), safe='')
-        async with session.get(
-            f'https://api.binance.com/api/v3/ticker/price?symbols={query}'
-        ) as response:
-            if response.status != 200:
-                raise RuntimeError(f"Live market data returned HTTP {response.status}")
-            payload = await response.json()
-
+    query = quote(json.dumps(symbols, separators=(',', ':')), safe='')
+    async with session.get(
+        f'{base_url}/api/v3/ticker/price?symbols={query}'
+    ) as response:
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}")
+        payload = await response.json()
     if not isinstance(payload, list):
-        raise RuntimeError("Live market data returned an invalid response")
-
+        raise RuntimeError("invalid response")
     by_symbol = {}
     for item in payload:
         if not isinstance(item, dict):
-            raise RuntimeError("Live market data contained an invalid entry")
+            raise RuntimeError("invalid entry")
         symbol = item.get('symbol')
-        try:
-            price = float(item.get('price'))
-        except (AttributeError, TypeError, ValueError):
-            raise RuntimeError("Live market data contained an invalid price")
-        if not symbol or not math.isfinite(price) or price <= 0:
-            raise RuntimeError("Live market data contained an invalid price")
-        by_symbol[symbol] = price
+        by_symbol[symbol] = item.get('price')
+    prices = {
+        asset: by_symbol[LIVE_MARKET_SYMBOLS[asset]]
+        for asset in assets
+    }
+    return _validate_live_prices(prices, assets)
 
+
+async def _fetch_binance_com(session, assets) -> Dict[str, float]:
+    return await _fetch_binance(session, assets, 'https://api.binance.com')
+
+
+async def _fetch_binance_us(session, assets) -> Dict[str, float]:
+    return await _fetch_binance(session, assets, 'https://api.binance.us')
+
+
+async def _fetch_coinbase(session, assets) -> Dict[str, float]:
+    async with session.get(
+        'https://api.coinbase.com/v2/exchange-rates?currency=USD'
+    ) as response:
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}")
+        payload = await response.json()
+    rates = payload.get('data', {}).get('rates', {})
+    symbols = {'A': 'BTC', 'B': 'ETH', 'C': 'SOL', 'D': 'XRP'}
     prices = {}
     for asset in assets:
-        symbol = LIVE_MARKET_SYMBOLS[asset]
-        if symbol not in by_symbol:
-            raise RuntimeError(f"Live market data missing {symbol}")
-        prices[asset] = by_symbol[symbol]
-    return prices
+        try:
+            prices[asset] = 1.0 / float(rates[symbols[asset]])
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            raise RuntimeError(f"missing or invalid {symbols[asset]} rate")
+    return _validate_live_prices(prices, assets)
+
+
+async def _fetch_kraken(session, assets) -> Dict[str, float]:
+    async with session.get(
+        'https://api.kraken.com/0/public/Ticker'
+        '?pair=XBTUSD,ETHUSD,SOLUSD,XRPUSD'
+    ) as response:
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}")
+        payload = await response.json()
+    result = payload.get('result', {})
+    aliases = {
+        'A': ('XXBTZUSD', 'XBTUSD'),
+        'B': ('XETHZUSD', 'ETHUSD'),
+        'C': ('SOLUSD',),
+        'D': ('XXRPZUSD', 'XRPUSD'),
+    }
+    prices = {}
+    for asset in assets:
+        ticker = next(
+            (result[name] for name in aliases[asset] if name in result),
+            None
+        )
+        if (not isinstance(ticker, dict)
+                or not isinstance(ticker.get('c'), list)
+                or not ticker['c']):
+            raise RuntimeError(f"missing or invalid {asset} ticker")
+        prices[asset] = ticker['c'][0]
+    return _validate_live_prices(prices, assets)
+
+
+async def _fetch_coingecko(session, assets) -> Dict[str, float]:
+    async with session.get(
+        'https://api.coingecko.com/api/v3/simple/price'
+        '?ids=bitcoin,ethereum,solana,ripple&vs_currencies=usd'
+    ) as response:
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}")
+        payload = await response.json()
+    ids = {'A': 'bitcoin', 'B': 'ethereum', 'C': 'solana', 'D': 'ripple'}
+    prices = {}
+    for asset in assets:
+        try:
+            prices[asset] = payload[ids[asset]]['usd']
+        except (KeyError, TypeError):
+            raise RuntimeError(f"missing or invalid {ids[asset]} price")
+    return _validate_live_prices(prices, assets)
+
+
+LIVE_MARKET_PROVIDERS = (
+    ('Binance.com', _fetch_binance_com),
+    ('Binance US', _fetch_binance_us),
+    ('Coinbase', _fetch_coinbase),
+    ('Kraken', _fetch_kraken),
+    ('CoinGecko', _fetch_coingecko),
+)
+
+
+async def fetch_live_prices(assets):
+    """Fetch live prices through an ordered provider chain."""
+    timeout = aiohttp.ClientTimeout(total=5)
+    errors = []
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for provider_name, provider in LIVE_MARKET_PROVIDERS:
+            try:
+                return await provider(session, assets)
+            except Exception as exc:
+                errors.append(f"{provider_name}: {exc}")
+    raise RuntimeError(
+        "Live market data: all providers failed (" + "; ".join(errors) + ")"
+    )
 
 
 @dataclass
@@ -121,6 +218,7 @@ class ExchangeServer:
         
         # Safety limits
         self.rate_limits: Dict[str, list] = {}  # team_id -> [timestamps]
+        self.high_frequency_rate_limits: Dict[str, list] = {}
         self.frozen_teams: Set[str] = set()
         
         # Event loop
@@ -164,7 +262,10 @@ class ExchangeServer:
         candidate = token.strip()
         for stored_token, team_id in self.team_tokens.items():
             if (secrets.compare_digest(stored_token, candidate)
-                    or secrets.compare_digest(stored_token, candidate.upper())):
+                    or secrets.compare_digest(
+                        stored_token.upper(),
+                        candidate.upper()
+                    )):
                 return team_id
         return None
 
@@ -343,7 +444,7 @@ class ExchangeServer:
             raise ValueError("No active round")
             
         self.running = False
-        if self.loop_task:
+        if self.loop_task and self.loop_task is not asyncio.current_task():
             self.loop_task.cancel()
             
         self.round_state = "ENDED"
@@ -450,7 +551,12 @@ class ExchangeServer:
                     "reason": f"Drawdown {drawdown*100:.1f}% exceeds {freeze_threshold*100:.1f}%"
                 })
     
-    async def handle_order(self, team_id: str, order_data: Dict) -> Dict:
+    async def handle_order(
+        self,
+        team_id: str,
+        order_data: Dict,
+        high_frequency: bool = False
+    ) -> Dict:
         """Handle order submission from team"""
         # Check if frozen
         if team_id in self.frozen_teams:
@@ -459,19 +565,28 @@ class ExchangeServer:
         # Check round state
         if self.round_state != "RUNNING":
             return {"error": "Round not running"}
+
+        if high_frequency and self.teams[team_id].track != 'advanced':
+            return {"error": "High-frequency trading is advanced-only"}
         
-        # Rate limit: 5 orders per second
+        # Advanced teams get a high-frequency allowance; all other order paths
+        # retain the standard 5 orders/second limit.
         now = time.time()
-        if team_id not in self.rate_limits:
-            self.rate_limits[team_id] = []
+        limits = (
+            self.high_frequency_rate_limits
+            if high_frequency else self.rate_limits
+        )
+        limit = 50 if high_frequency else 5
+        if team_id not in limits:
+            limits[team_id] = []
         
         # Remove old timestamps
-        self.rate_limits[team_id] = [t for t in self.rate_limits[team_id] if now - t < 1.0]
+        limits[team_id] = [t for t in limits[team_id] if now - t < 1.0]
         
-        if len(self.rate_limits[team_id]) >= 5:
-            return {"error": "Rate limit exceeded (5 orders/second)"}
+        if len(limits[team_id]) >= limit:
+            return {"error": f"Rate limit exceeded ({limit} orders/second)"}
         
-        self.rate_limits[team_id].append(now)
+        limits[team_id].append(now)
         
         # Submit order
         try:
@@ -681,7 +796,8 @@ async def handle_login_team(request):
     response = web.json_response({
         "ok": True,
         "team_id": team_id,
-        "team_name": server.teams[team_id].team_name
+        "team_name": server.teams[team_id].team_name,
+        "track": server.teams[team_id].track
     })
     _set_session_cookie(request, response, 'team_session', session_id)
     return response
@@ -734,6 +850,32 @@ async def handle_admin_credentials(request):
     )
 
 
+async def handle_advanced_order(request):
+    """Submit an authenticated high-frequency order for advanced teams."""
+    team_id = server.resolve_team_session(request.cookies.get('team_session'))
+    if not team_id:
+        return web.json_response({"error": "Authentication required"}, status=401)
+    if server.teams[team_id].track != 'advanced':
+        return web.json_response(
+            {"error": "High-frequency trading is advanced-only"},
+            status=403
+        )
+
+    try:
+        payload = await request.json()
+    except (ContentTypeError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return web.json_response({"error": "Invalid JSON"}, status=400)
+    if not isinstance(payload, dict):
+        return web.json_response({"error": "Invalid order payload"}, status=400)
+
+    order = payload.get('order', payload)
+    if not isinstance(order, dict):
+        return web.json_response({"error": "Invalid order payload"}, status=400)
+
+    result = await server.handle_order(team_id, order, high_frequency=True)
+    return web.json_response(result)
+
+
 async def handle_websocket_team(request):
     """WebSocket handler for teams"""
     team_id = server.resolve_team_session(request.cookies.get('team_session'))
@@ -750,7 +892,8 @@ async def handle_websocket_team(request):
     await ws.send_json({
         "type": "CONNECTED",
         "team_id": team_id,
-        "team_name": server.teams[team_id].team_name
+        "team_name": server.teams[team_id].team_name,
+        "track": server.teams[team_id].track
     })
     await ws.send_json(server.get_state())
     
@@ -761,6 +904,16 @@ async def handle_websocket_team(request):
                 
                 if data['type'] == 'ORDER':
                     result = await server.handle_order(team_id, data['order'])
+                    await ws.send_json({"type": "ORDER_RESULT", "result": result})
+                elif data['type'] == 'HF_ORDER':
+                    if server.teams[team_id].track != 'advanced':
+                        result = {"error": "High-frequency trading is advanced-only"}
+                    else:
+                        result = await server.handle_order(
+                            team_id,
+                            data['order'],
+                            high_frequency=True
+                        )
                     await ws.send_json({"type": "ORDER_RESULT", "result": result})
                     
             elif msg.type == WSMsgType.ERROR:
@@ -853,6 +1006,7 @@ def create_app():
     app.router.add_post('/api/login/team', handle_login_team)
     app.router.add_post('/api/login/admin', handle_login_admin)
     app.router.add_post('/api/logout', handle_logout)
+    app.router.add_post('/api/advanced/order', handle_advanced_order)
     app.router.add_get('/api/admin/credentials.csv', handle_admin_credentials)
     
     # Serve static files

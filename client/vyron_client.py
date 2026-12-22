@@ -26,6 +26,10 @@ class VyronClient:
         self.ws = None
         self.team_id = None
         self.team_name = None
+        self.track = None
+        self.http_url = None
+        self.session_cookie = None
+        self._http_session = None
         
         # Market data
         self.prices: Dict[str, float] = {}
@@ -42,6 +46,7 @@ class VyronClient:
         parsed = urlparse(self.url)
         http_scheme = 'https' if parsed.scheme == 'wss' else 'http'
         http_url = f"{http_scheme}://{parsed.netloc}"
+        self.http_url = http_url
         origin = http_url
 
         async with aiohttp.ClientSession() as session:
@@ -59,6 +64,7 @@ class VyronClient:
                 if not cookie:
                     raise RuntimeError("Login did not create a team session")
                 session_cookie = f"team_session={cookie.value}"
+                self.session_cookie = session_cookie
 
         ws_scheme = 'wss' if parsed.scheme == 'wss' else 'ws'
         uri = f"{ws_scheme}://{parsed.netloc}/ws/team"
@@ -81,6 +87,7 @@ class VyronClient:
         if msg_type == 'CONNECTED':
             self.team_id = data['team_id']
             self.team_name = data['team_name']
+            self.track = data.get('track')
             print(f"Authenticated as {self.team_name} ({self.team_id})")
             
         elif msg_type == 'MARKET_UPDATE':
@@ -132,6 +139,49 @@ class VyronClient:
         response = await self.ws.recv()
         result = json.loads(response)
         return result.get('result', {})
+
+    async def submit_high_frequency_order(
+        self,
+        asset: str,
+        side: str,
+        quantity: int,
+        order_type: str = "LIMIT",
+        price: Optional[float] = None
+    ) -> Dict:
+        """Submit an authenticated advanced-team order over HTTP."""
+        if not self.http_url or not self.session_cookie:
+            raise RuntimeError("Client is not connected")
+        if self.track != 'advanced':
+            raise PermissionError("High-frequency trading is advanced-only")
+
+        if self._http_session is None or self._http_session.closed:
+            self._http_session = aiohttp.ClientSession()
+
+        payload = {
+            "order": {
+                "asset": asset,
+                "side": side.upper(),
+                "order_type": order_type.upper(),
+                "quantity": quantity,
+                "price": price
+            }
+        }
+        async with self._http_session.post(
+            f"{self.http_url}/api/advanced/order",
+            json=payload,
+            headers={"Cookie": self.session_cookie}
+        ) as response:
+            result = await response.json()
+            if response.status != 200:
+                raise RuntimeError(result.get('error', 'Order submission failed'))
+            return result
+
+    async def close(self):
+        """Close the WebSocket and HTTP session."""
+        if self.ws:
+            await self.ws.close()
+        if self._http_session and not self._http_session.closed:
+            await self._http_session.close()
     
     def get_best_bid(self, asset: str) -> Optional[float]:
         """Get best bid price for an asset"""
@@ -165,7 +215,10 @@ class VyronClient:
     async def run(self):
         """Run the bot (connects and listens)"""
         await self.connect()
-        await self._listen()
+        try:
+            await self._listen()
+        finally:
+            await self.close()
 
 
 # Example bot: Simple mean reversion

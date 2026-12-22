@@ -18,6 +18,8 @@
             height: 100vh;
         }
 
+        [hidden] { display: none !important; }
+
         /* TradingView-style Layout */
         .trading-container {
             display: grid;
@@ -26,6 +28,68 @@
             height: 100vh;
             gap: 1px;
             background: #0e1117;
+        }
+
+        .starter-dashboard {
+            min-height: 100vh;
+            padding: 24px;
+            background: #131722;
+        }
+
+        .starter-top-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 32px;
+        }
+
+        .starter-card {
+            max-width: 720px;
+            margin: 8vh auto 0;
+            padding: 32px;
+            background: #1e222d;
+            border: 1px solid #2a2e39;
+            border-radius: 10px;
+        }
+
+        .starter-track {
+            color: #2962ff;
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 1px;
+            text-transform: uppercase;
+        }
+
+        .starter-card h1 {
+            margin: 8px 0;
+            font-size: 28px;
+        }
+
+        .starter-description {
+            color: #787b86;
+            line-height: 1.5;
+        }
+
+        .starter-lock {
+            margin: 24px 0;
+            padding: 14px;
+            background: #2a2e39;
+            border-left: 4px solid #f23645;
+            border-radius: 6px;
+            font-size: 14px;
+            font-weight: 600;
+        }
+
+        .starter-metrics {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 12px;
+        }
+
+        .starter-metric {
+            padding: 16px;
+            background: #131722;
+            border-radius: 6px;
         }
 
         /* Top Bar */
@@ -529,7 +593,39 @@
     </style>
 </head>
 <body>
-    <div class="trading-container">
+    <main id="beginnerDashboard" class="starter-dashboard" hidden>
+        <div class="starter-top-bar">
+            <div class="logo">VYRON EXCHANGE</div>
+            <div class="connection-status">
+                <div class="status-dot" id="beginnerStatusDot"></div>
+                <span id="beginnerStatusText">Disconnected</span>
+            </div>
+        </div>
+        <section class="starter-card">
+            <div class="starter-track">Beginner track</div>
+            <h1 id="beginnerTeamName">Team dashboard</h1>
+            <p class="starter-description">
+                This starter dashboard shows limited round information. The advanced trading terminal is locked for your team.
+            </p>
+            <div class="starter-lock">🔒 Advanced trading terminal locked</div>
+            <div class="starter-metrics">
+                <div class="starter-metric">
+                    <div class="metric-label">Account Value</div>
+                    <div class="metric-value" id="beginnerAccountValue">$100,000.00</div>
+                </div>
+                <div class="starter-metric">
+                    <div class="metric-label">Round</div>
+                    <div class="metric-value" id="beginnerRound">-</div>
+                </div>
+                <div class="starter-metric">
+                    <div class="metric-label">Round Status</div>
+                    <div class="metric-value" id="beginnerRoundStatus">Waiting</div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <div id="advancedDashboard" class="trading-container" hidden>
         <!-- Top Bar -->
         <div class="top-bar">
             <div class="logo">VYRON EXCHANGE</div>
@@ -586,6 +682,7 @@
             <div class="trading-tabs">
                 <div class="tab active" data-tab="trade">Trade</div>
                 <div class="tab" data-tab="positions">Positions</div>
+                <div class="tab" data-tab="advanced" id="advancedTab" hidden>Advanced</div>
             </div>
 
             <div class="tab-content active" data-content="trade">
@@ -635,6 +732,21 @@
                             <tr><td colspan="5" style="text-align: center; color: #787b86; padding: 24px;">No positions</td></tr>
                         </tbody>
                     </table>
+                </div>
+            </div>
+
+            <div class="tab-content" data-content="advanced" id="advancedContent">
+                <div class="form-group">
+                    <label class="form-label" for="botCode">Advanced bot strategy</label>
+                    <textarea id="botCode" class="form-input"
+                        style="min-height:220px;resize:vertical;font-family:'Courier New',monospace;"
+                        spellcheck="false"></textarea>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;">
+                    <button type="button" class="btn" id="saveBotCode"
+                        style="background:#2962ff;color:#fff;">Save template</button>
+                    <button type="button" class="btn" id="downloadBotCode"
+                        style="background:#2a2e39;color:#d1d4dc;">Download .py</button>
                 </div>
             </div>
         </div>
@@ -756,6 +868,8 @@
 
         let ws = null;
         let teamId = null;
+        let dashboardTrack = null;
+        let chartInitialized = false;
         let currentAsset = null;
         let chart = null;
         let candleSeries = null;
@@ -813,13 +927,11 @@
             ws = new WebSocket(`${protocol}//${window.location.host}/ws/team`);
 
             ws.onopen = () => {
-                document.getElementById('statusDot').classList.add('connected');
-                document.getElementById('statusText').textContent = 'Connected';
+                setConnectionStatus(true);
             };
 
             ws.onclose = () => {
-                document.getElementById('statusDot').classList.remove('connected');
-                document.getElementById('statusText').textContent = 'Disconnected';
+                setConnectionStatus(false);
                 if (!connectedOnce) {
                     sessionStorage.removeItem('vyronTeamAuthenticated');
                     showLogin('The team link or token is invalid.');
@@ -834,11 +946,26 @@
             };
         }
 
+        function setConnectionStatus(connected) {
+            [
+                ['statusDot', 'statusText'],
+                ['beginnerStatusDot', 'beginnerStatusText']
+            ].forEach(([dotId, textId]) => {
+                const dot = document.getElementById(dotId);
+                const text = document.getElementById(textId);
+                if (dot) dot.classList.toggle('connected', connected);
+                if (text) text.textContent = connected ? 'Connected' : 'Disconnected';
+            });
+        }
+
         function handleMessage(data) {
             switch(data.type) {
                 case 'CONNECTED':
                     connectedOnce = true;
                     teamId = data.team_id;
+                    dashboardTrack = data.track === 'beginner' ? 'beginner' : 'advanced';
+                    selectDashboard(data);
+                    enableAdvancedFeatures();
                     showToast(`Connected as ${data.team_name}`, 'success');
                     break;
                     
@@ -866,7 +993,65 @@
             }
         }
 
+        function enableAdvancedFeatures() {
+            if (dashboardTrack !== 'advanced') return;
+            document.getElementById('advancedTab').hidden = false;
+            const editor = document.getElementById('botCode');
+            editor.value = localStorage.getItem('vyronAdvancedBotCode') || `import asyncio
+from client.vyron_client import VyronClient
+
+async def on_market_update(client):
+    # Trading remains locked outside RUNNING.
+    if client.get_mid_price("A") is None:
+        return
+    await client.submit_high_frequency_order(
+        asset="A",
+        side="BUY",
+        quantity=10,
+        order_type="MARKET"
+    )
+
+async def main():
+    client = VyronClient(
+        "wss://qc2-0.onrender.com",
+        "YOUR_TEAM_LOGIN_CODE"
+    )
+    client.on_market_update = on_market_update
+    await client.run()
+
+asyncio.run(main())
+`;
+        }
+
+        function selectDashboard(data) {
+            const beginner = document.getElementById('beginnerDashboard');
+            const advanced = document.getElementById('advancedDashboard');
+
+            if (dashboardTrack === 'beginner') {
+                beginner.hidden = false;
+                advanced.hidden = true;
+                document.getElementById('beginnerTeamName').textContent = data.team_name;
+                return;
+            }
+
+            beginner.hidden = true;
+            advanced.hidden = false;
+            if (!chartInitialized) {
+                initChart();
+                chartInitialized = true;
+            }
+        }
+
         function updateRoundState(data) {
+            if (dashboardTrack === 'beginner') {
+                if (data.round) document.getElementById('beginnerRound').textContent = data.round;
+                if (data.state) {
+                    document.getElementById('beginnerRoundStatus').textContent =
+                        data.state === 'RUNNING' ? 'Trading live' : data.state.toLowerCase();
+                }
+                return;
+            }
+
             if (data.config && data.config.market_symbols) {
                 marketSymbols = data.config.market_symbols;
             }
@@ -898,6 +1083,11 @@
         }
 
         function updateMarket(data) {
+            if (dashboardTrack === 'beginner') {
+                if (data.team_state) updateAccountMetrics(data.team_state);
+                return;
+            }
+
             // Update watchlist and prices
             if (data.prices) {
                 updateWatchlist(data.prices);
@@ -1062,7 +1252,12 @@
         }
 
         function updateAccountMetrics(state) {
-            document.getElementById('accountValue').textContent = `$${state.total_value.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
+            const accountValue = dashboardTrack === 'beginner'
+                ? document.getElementById('beginnerAccountValue')
+                : document.getElementById('accountValue');
+            accountValue.textContent = `$${state.total_value.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
+            if (dashboardTrack === 'beginner') return;
+
             document.getElementById('cash').textContent = `$${state.cash.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
             
             const pnl = state.total_value - 100000;
@@ -1179,6 +1374,22 @@
 
             document.getElementById('btnBuy').addEventListener('click', () => submitOrder('BUY'));
             document.getElementById('btnSell').addEventListener('click', () => submitOrder('SELL'));
+            document.getElementById('saveBotCode').addEventListener('click', () => {
+                localStorage.setItem('vyronAdvancedBotCode', document.getElementById('botCode').value);
+                showToast('Advanced bot template saved', 'success');
+            });
+            document.getElementById('downloadBotCode').addEventListener('click', () => {
+                const code = document.getElementById('botCode').value;
+                const blob = new Blob([code], { type: 'text/x-python' });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = 'vyron_strategy.py';
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                URL.revokeObjectURL(url);
+            });
 
             document.querySelectorAll('.tab').forEach(tab => {
                 tab.addEventListener('click', () => {
@@ -1190,8 +1401,6 @@
                 });
             });
 
-            // Initialize
-            initChart();
             connect();
         }
     </script>
