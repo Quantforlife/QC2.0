@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vyron Exchange - Leaderboard</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #0a0e27;
+            color: #e0e0e0;
+            padding: 20px;
+            overflow: hidden;
+        }
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            padding: 30px;
+            border-radius: 15px;
+            margin-bottom: 30px;
+            text-align: center;
+        }
+        .header h1 { font-size: 48px; margin-bottom: 10px; }
+        .header .subtitle { font-size: 24px; opacity: 0.9; }
+        .leaderboard {
+            background: #1a1f3a;
+            border-radius: 15px;
+            padding: 30px;
+            border: 2px solid #2a2f4a;
+        }
+        .leaderboard-row {
+            display: grid;
+            grid-template-columns: 100px 1fr 200px;
+            align-items: center;
+            padding: 20px;
+            margin-bottom: 15px;
+            background: #252a4a;
+            border-radius: 10px;
+            transition: all 0.3s;
+        }
+        .leaderboard-row:hover {
+            transform: scale(1.02);
+            background: #2a2f54;
+        }
+        .rank {
+            font-size: 36px;
+            font-weight: bold;
+            color: #667eea;
+            text-align: center;
+        }
+        .rank-1 { color: #fbbf24; }
+        .rank-2 { color: #d1d5db; }
+        .rank-3 { color: #cd7f32; }
+        .team-name {
+            font-size: 28px;
+            font-weight: bold;
+        }
+        .value {
+            font-size: 32px;
+            font-weight: bold;
+            text-align: right;
+            color: #4ade80;
+        }
+        .value.negative {
+            color: #f87171;
+        }
+        .frozen-badge {
+            display: inline-block;
+            background: #ef4444;
+            color: white;
+            padding: 5px 10px;
+            border-radius: 5px;
+            font-size: 14px;
+            margin-left: 10px;
+        }
+        .news-ticker {
+            position: fixed;
+            bottom: 0;
+            left: 0;
+            right: 0;
+            background: #f59e0b;
+            color: #0a0e27;
+            padding: 15px;
+            font-size: 20px;
+            font-weight: bold;
+            overflow: hidden;
+        }
+        .ticker-content {
+            display: inline-block;
+            white-space: nowrap;
+            animation: ticker 20s linear infinite;
+        }
+        @keyframes ticker {
+            from { transform: translateX(100%); }
+            to { transform: translateX(-100%); }
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>🏆 VYRON EXCHANGE LEADERBOARD 🏆</h1>
+        <div class="subtitle" id="roundInfo">Waiting for round...</div>
+    </div>
+
+    <div class="leaderboard" id="leaderboard">
+        <div style="text-align: center; color: #6b7280; font-size: 24px; padding: 50px;">
+            Waiting for competition to start...
+        </div>
+    </div>
+
+    <div class="news-ticker" id="newsTicker" style="display: none;">
+        <div class="ticker-content" id="tickerContent"></div>
+    </div>
+
+    <script>
+        let ws = null;
+
+        function connect() {
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${protocol}//${window.location.host}/ws/board`);
+
+            ws.onopen = () => {
+                console.log('Connected to leaderboard feed');
+            };
+
+            ws.onclose = () => {
+                console.log('Disconnected');
+                setTimeout(connect, 3000);
+            };
+
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                handleMessage(data);
+            };
+        }
+
+        function handleMessage(data) {
+            if (data.type === 'STATE') {
+                document.getElementById('roundInfo').textContent = 
+                    `${data.round || 'IDLE'} - ${data.state}`;
+            } else if (data.type === 'MARKET_UPDATE') {
+                updateLeaderboard(data.leaderboard);
+                updateNews(data.events);
+            }
+        }
+
+        function updateLeaderboard(standings) {
+            if (!standings || standings.length === 0) return;
+
+            const board = document.getElementById('leaderboard');
+            board.innerHTML = '';
+
+            standings.forEach((team, index) => {
+                const row = document.createElement('div');
+                row.className = 'leaderboard-row';
+                
+                const rankClass = index === 0 ? 'rank-1' : index === 1 ? 'rank-2' : index === 2 ? 'rank-3' : 'rank';
+                const valueClass = team.value >= 100000 ? 'value' : 'value negative';
+                const frozenBadge = team.frozen ? '<span class="frozen-badge">FROZEN</span>' : '';
+                
+                row.innerHTML = `
+                    <div class="rank ${rankClass}">#${index + 1}</div>
+                    <div class="team-name">${team.team_name}${frozenBadge}</div>
+                    <div class="${valueClass}">$${team.value.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</div>
+                `;
+                
+                board.appendChild(row);
+            });
+        }
+
+        function updateNews(events) {
+            const ticker = document.getElementById('newsTicker');
+            const content = document.getElementById('tickerContent');
+            
+            if (events && events.length > 0) {
+                const headlines = events.map(e => e.headline).join(' • ');
+                content.textContent = headlines;
+                ticker.style.display = 'block';
+            } else {
+                ticker.style.display = 'none';
+            }
+        }
+
+        connect();
+    </script>
+</body>
+</html>

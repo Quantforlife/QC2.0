@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VYRON Exchange - Admin Console</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Ubuntu, sans-serif;
+            background: #0a0e1a;
+            color: #e0e0e0;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+        }
+
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            padding: 24px;
+            border-radius: 12px;
+            margin-bottom: 24px;
+        }
+
+        .header h1 {
+            font-size: 28px;
+            margin-bottom: 8px;
+        }
+
+        .header-info {
+            font-size: 14px;
+            opacity: 0.9;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 20px;
+            margin-bottom: 24px;
+        }
+
+        .card {
+            background: #1a1f2e;
+            border-radius: 12px;
+            padding: 24px;
+            border: 1px solid #2a2f3e;
+        }
+
+        .card h2 {
+            color: #667eea;
+            margin-bottom: 20px;
+            font-size: 18px;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .status-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 16px;
+        }
+
+        .status-item {
+            background: #252a3e;
+            padding: 16px;
+            border-radius: 8px;
+        }
+
+        .status-label {
+            font-size: 11px;
+            color: #9ca3af;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 6px;
+        }
+
+        .status-value {
+            font-size: 24px;
+            font-weight: 700;
+            color: #e0e0e0;
+        }
+
+        .status-value.success { color: #10b981; }
+        .status-value.warning { color: #f59e0b; }
+        .status-value.danger { color: #ef4444; }
+        .status-value.info { color: #3b82f6; }
+
+        .controls {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+            gap: 12px;
+        }
+
+        .btn {
+            padding: 14px 20px;
+            border: none;
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 16px rgba(0, 0, 0, 0.3);
+        }
+
+        .btn:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+            transform: none;
+        }
+
+        .btn-primary { background: #667eea; color: white; }
+        .btn-success { background: #10b981; color: white; }
+        .btn-warning { background: #f59e0b; color: #000; }
+        .btn-danger { background: #ef4444; color: white; }
+        .btn-secondary { background: #6b7280; color: white; }
+
+        .round-selector {
+            display: grid;
+            grid-template-columns: repeat(5, 1fr);
+            gap: 12px;
+            margin-bottom: 16px;
+        }
+
+        .round-option {
+            padding: 16px;
+            background: #252a3e;
+            border: 2px solid #2a2f3e;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: all 0.2s;
+            text-align: center;
+        }
+
+        .round-option:hover {
+            border-color: #667eea;
+        }
+
+        .round-option.selected {
+            border-color: #667eea;
+            background: #2a2f4e;
+        }
+
+        .round-name {
+            font-size: 18px;
+            font-weight: 700;
+            margin-bottom: 4px;
+            color: #667eea;
+        }
+
+        .round-details {
+            font-size: 11px;
+            color: #9ca3af;
+        }
+
+        .teams-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 14px;
+        }
+
+        .teams-table th {
+            text-align: left;
+            padding: 12px;
+            background: #252a3e;
+            font-weight: 600;
+            color: #9ca3af;
+            text-transform: uppercase;
+            font-size: 11px;
+            letter-spacing: 0.5px;
+        }
+
+        .teams-table td {
+            padding: 12px;
+            border-bottom: 1px solid #2a2f3e;
+        }
+
+        .teams-table tr:hover {
+            background: #252a3e;
+        }
+
+        .connection-indicator {
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            margin-right: 8px;
+        }
+
+        .connected { background: #10b981; }
+        .disconnected { background: #6b7280; }
+
+        .log-panel {
+            background: #0f1419;
+            border: 1px solid #2a2f3e;
+            border-radius: 8px;
+            padding: 16px;
+            height: 300px;
+            overflow-y: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 12px;
+        }
+
+        .log-entry {
+            margin-bottom: 8px;
+            padding: 4px 0;
+        }
+
+        .log-timestamp {
+            color: #6b7280;
+            margin-right: 8px;
+        }
+
+        .log-info { color: #3b82f6; }
+        .log-success { color: #10b981; }
+        .log-warning { color: #f59e0b; }
+        .log-error { color: #ef4444; }
+
+        .modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0, 0, 0, 0.8);
+            align-items: center;
+            justify-content: center;
+            z-index: 1000;
+        }
+
+        .modal.show {
+            display: flex;
+        }
+
+        .modal-content {
+            background: #1a1f2e;
+            padding: 32px;
+            border-radius: 12px;
+            max-width: 500px;
+            width: 90%;
+            border: 1px solid #2a2f3e;
+        }
+
+        .modal-header {
+            font-size: 20px;
+            font-weight: 600;
+            margin-bottom: 20px;
+            color: #667eea;
+        }
+
+        .modal-buttons {
+            display: flex;
+            gap: 12px;
+            margin-top: 24px;
+        }
+
+        input, select {
+            width: 100%;
+            padding: 12px;
+            margin: 10px 0;
+            border: 1px solid #2a2f3e;
+            border-radius: 8px;
+            background: #252a3e;
+            color: #e0e0e0;
+            font-size: 14px;
+        }
+
+        input:focus, select:focus {
+            outline: none;
+            border-color: #667eea;
+        }
+
+        .alert {
+            padding: 12px 16px;
+            border-radius: 8px;
+            margin-bottom: 16px;
+            font-size: 14px;
+        }
+
+        .alert-success {
+            background: rgba(16, 185, 129, 0.1);
+            border: 1px solid #10b981;
+            color: #10b981;
+        }
+
+        .alert-danger {
+            background: rgba(239, 68, 68, 0.1);
+            border: 1px solid #ef4444;
+            color: #ef4444;
+        }
+
+        .connection-status {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            padding: 12px 20px;
+            border-radius: 8px;
+            font-size: 13px;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            z-index: 999;
+        }
+
+        .connection-status.connected {
+            background: #10b981;
+            color: white;
+        }
+
+        .connection-status.disconnected {
+            background: #ef4444;
+            color: white;
+        }
+    </style>
+</head>
+<body>
+    <div class="connection-status disconnected" id="connStatus">
+        <span id="connText">Disconnected</span>
+    </div>
+
+    <div class="container">
+        <div class="header">
+            <h1>🎮 VYRON EXCHANGE - Admin Control Center</h1>
+            <div class="header-info">Competition Management & Monitoring System</div>
+        </div>
+
+        <div id="alertContainer"></div>
+
+        <div class="grid">
+            <div class="card">
+                <h2>⚡ System Status</h2>
+                <div class="status-grid">
+                    <div class="status-item">
+                        <div class="status-label">Current Round</div>
+                        <div class="status-value info" id="currentRound">IDLE</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">State</div>
+                        <div class="status-value" id="roundState">IDLE</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">Time Elapsed</div>
+                        <div class="status-value" id="timeDisplay">00:00</div>
+                    </div>
+                    <div class="status-item">
+                        <div class="status-label">Connected Teams</div>
+                        <div class="status-value success" id="connectedCount">0 / 0</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="card" style="margin-bottom: 24px;">
+            <h2>🎯 Round Selection</h2>
+            <div class="round-selector">
+                <div class="round-option" data-round="P">
+                    <div class="round-name">P</div>
+                    <div class="round-details">Practice<br>5min • 0pts</div>
+                </div>
+                <div class="round-option" data-round="R1">
+                    <div class="round-name">R1</div>
+                    <div class="round-details">Calm<br>10min • 15pts</div>
+                </div>
+                <div class="round-option" data-round="R2">
+                    <div class="round-name">R2</div>
+                    <div class="round-details">News Shock<br>10min • 20pts</div>
+                </div>
+                <div class="round-option" data-round="R3">
+                    <div class="round-name">R3</div>
+                    <div class="round-details">Liquidity<br>10min • 20pts</div>
+                </div>
+                <div class="round-option" data-round="R4">
+                    <div class="round-name">R4</div>
+                    <div class="round-details">Final Chaos<br>15min • 25pts</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="card" style="margin-bottom: 24px;">
+            <h2>🎮 Round Controls</h2>
+            <div class="controls">
+                <button class="btn btn-primary" onclick="prepareRound()" id="btnPrepare">Prepare Round</button>
+                <button class="btn btn-success" onclick="sendCommand('START')" id="btnStart" disabled>▶ Start</button>
+                <button class="btn btn-warning" onclick="sendCommand('PAUSE')" id="btnPause" disabled>⏸ Pause</button>
+                <button class="btn btn-warning" onclick="sendCommand('RESUME')" id="btnResume" disabled>▶ Resume</button>
+                <button class="btn btn-danger" onclick="endRound()" id="btnEnd" disabled>⏹ End Round</button>
+                <button class="btn btn-secondary" onclick="sendCommand('RESET')" id="btnReset">🔄 Reset</button>
+            </div>
+        </div>
+
+        <div class="card">
+            <h2>📊 Activity Log</h2>
+            <div class="log-panel" id="logPanel"></div>
+        </div>
+
+        <div class="card" style="margin-top: 24px;">
+            <h2>👥 Connected Teams</h2>
+            <table class="teams-table" id="teamsTable">
+                <thead>
+                    <tr>
+                        <th>Status</th>
+                        <th>Team ID</th>
+                        <th>Team Name</th>
+                        <th>Track</th>
+                    </tr>
+                </thead>
+                <tbody id="teamsBody">
+                    <tr><td colspan="4" style="text-align: center; color: #6b7280;">Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="modal" id="endModal">
+        <div class="modal-content">
+            <div class="modal-header">⚠️ End Round Confirmation</div>
+            <p style="color: #9ca3af; margin-bottom: 20px;">
+                This will end the current round and calculate final scores. This action cannot be undone.
+            </p>
+            <p style="color: #e0e0e0; margin-bottom: 10px;">Type <strong>END</strong> to confirm:</p>
+            <input type="text" id="endConfirm" placeholder="Type END">
+            <div class="modal-buttons">
+                <button class="btn btn-danger" onclick="confirmEnd()" style="flex: 1;">End Round</button>
+                <button class="btn btn-secondary" onclick="closeModal()" style="flex: 1;">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let ws = null;
+        let currentState = 'IDLE';
+        let selectedRound = null;
+        const logs = [];
+
+        function connect() {
+            const token = prompt('Enter admin token:');
+            if (!token) {
+                addLog('No token provided', 'error');
+                return;
+            }
+
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${protocol}//${window.location.host}/ws/admin?token=${token}`);
+
+            ws.onopen = () => {
+                document.getElementById('connStatus').className = 'connection-status connected';
+                document.getElementById('connText').textContent = 'Connected';
+                addLog('Connected to exchange server', 'success');
+            };
+
+            ws.onclose = () => {
+                document.getElementById('connStatus').className = 'connection-status disconnected';
+                document.getElementById('connText').textContent = 'Disconnected';
+                addLog('Disconnected from server', 'warning');
+                setTimeout(connect, 3000);
+            };
+
+            ws.onerror = (error) => {
+                addLog('Connection error - check admin token', 'error');
+            };
+
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                handleMessage(data);
+            };
+        }
+
+        function handleMessage(data) {
+            if (data.type === 'STATE') {
+                currentState = data.state;
+                document.getElementById('currentRound').textContent = data.round || 'IDLE';
+                document.getElementById('roundState').textContent = data.state;
+                
+                // Update connection count
+                const connCount = data.connected_teams || 0;
+                const totalCount = data.total_teams || 0;
+                document.getElementById('connectedCount').textContent = `${connCount} / ${totalCount}`;
+                
+                // Update time
+                const time = data.time || 0;
+                const mins = Math.floor(time / 60);
+                const secs = time % 60;
+                document.getElementById('timeDisplay').textContent = 
+                    `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+                
+                // Set state indicator color
+                const stateEl = document.getElementById('roundState');
+                stateEl.className = 'status-value';
+                if (data.state === 'RUNNING') stateEl.classList.add('success');
+                else if (data.state === 'PREPARED') stateEl.classList.add('info');
+                else if (data.state === 'PAUSED') stateEl.classList.add('warning');
+                
+                updateButtons();
+                addLog(`State changed to: ${data.state}`, 'info');
+                
+            } else if (data.type === 'COMMAND_RESULT') {
+                if (data.result.error) {
+                    showAlert(data.result.error, 'danger');
+                    addLog(`Error: ${data.result.error}`, 'error');
+                } else {
+                    showAlert(`Success: ${data.result.status}`, 'success');
+                    addLog(`Command successful: ${data.result.status}`, 'success');
+                }
+            } else if (data.type === 'ERROR') {
+                showAlert(`Error: ${data.error}`, 'danger');
+                addLog(`Error: ${data.error}`, 'error');
+            }
+        }
+
+        function updateButtons() {
+            document.getElementById('btnPrepare').disabled = currentState !== 'IDLE';
+            document.getElementById('btnStart').disabled = currentState !== 'PREPARED';
+            document.getElementById('btnPause').disabled = currentState !== 'RUNNING';
+            document.getElementById('btnResume').disabled = currentState !== 'PAUSED';
+            document.getElementById('btnEnd').disabled = !['RUNNING', 'PAUSED'].includes(currentState);
+            document.getElementById('btnReset').disabled = currentState === 'RUNNING';
+        }
+
+        function sendCommand(command, data = {}) {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                showAlert('Not connected to server', 'danger');
+                return;
+            }
+            addLog(`Sending command: ${command}`, 'info');
+            ws.send(JSON.stringify({ command, ...data }));
+        }
+
+        function prepareRound() {
+            if (!selectedRound) {
+                showAlert('Please select a round first', 'danger');
+                return;
+            }
+            sendCommand('PREPARE', { round: selectedRound });
+        }
+
+        function endRound() {
+            document.getElementById('endModal').classList.add('show');
+        }
+
+        function confirmEnd() {
+            const confirm = document.getElementById('endConfirm').value;
+            if (confirm === 'END') {
+                sendCommand('END');
+                closeModal();
+                document.getElementById('endConfirm').value = '';
+            } else {
+                showAlert('Please type END to confirm', 'danger');
+            }
+        }
+
+        function closeModal() {
+            document.getElementById('endModal').classList.remove('show');
+        }
+
+        function showAlert(message, type) {
+            const container = document.getElementById('alertContainer');
+            const alert = document.createElement('div');
+            alert.className = `alert alert-${type}`;
+            alert.textContent = message;
+            container.appendChild(alert);
+
+            setTimeout(() => alert.remove(), 5000);
+        }
+
+        function addLog(message, type = 'info') {
+            const timestamp = new Date().toLocaleTimeString();
+            const logPanel = document.getElementById('logPanel');
+            const entry = document.createElement('div');
+            entry.className = 'log-entry';
+            entry.innerHTML = `<span class="log-timestamp">[${timestamp}]</span><span class="log-${type}">${message}</span>`;
+            logPanel.appendChild(entry);
+            logPanel.scrollTop = logPanel.scrollHeight;
+
+            logs.push({ timestamp, message, type });
+            if (logs.length > 100) logs.shift();
+        }
+
+        // Round selection
+        document.querySelectorAll('.round-option').forEach(option => {
+            option.addEventListener('click', () => {
+                document.querySelectorAll('.round-option').forEach(o => o.classList.remove('selected'));
+                option.classList.add('selected');
+                selectedRound = option.dataset.round;
+                addLog(`Selected round: ${selectedRound}`, 'info');
+            });
+        });
+
+        // Initialize
+        addLog('Admin console initialized', 'info');
+        connect();
+    </script>
+</body>
+</html>

@@ -1,0 +1,698 @@
+"""
+Vyron Exchange - Main Server
+Serves web UI and handles WebSocket connections
+"""
+import os
+import sys
+import json
+import time
+import asyncio
+import hashlib
+import secrets
+from pathlib import Path
+from typing import Dict, List, Set, Optional
+from dataclasses import dataclass, asdict
+
+# Add parent directory to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from aiohttp import web
+from aiohttp import WSMsgType
+
+from engine.matching import MatchingEngine
+from engine.simulation import RoundSimulator, create_round_config
+from engine.robots import RobotManager
+
+
+@dataclass
+class TeamInfo:
+    team_id: str
+    team_name: str
+    track: str  # "beginner" or "advanced"
+    token: str
+
+
+class ExchangeServer:
+    """Main exchange server"""
+    
+    def __init__(self, admin_token: str, seed: Optional[str] = None):
+        self.admin_token = admin_token
+        self.seed = seed or secrets.token_hex(16)
+        self.seed_fingerprint = hashlib.sha256(self.seed.encode()).hexdigest()[:16]
+        
+        # Teams
+        self.teams: Dict[str, TeamInfo] = {}
+        self.team_tokens: Dict[str, str] = {}  # token -> team_id
+        
+        # WebSocket connections
+        self.connections: Dict[str, web.WebSocketResponse] = {}  # team_id -> ws
+        self.admin_ws: Optional[web.WebSocketResponse] = None
+        self.board_ws: Set[web.WebSocketResponse] = set()
+        
+        # Exchange state
+        self.engine: Optional[MatchingEngine] = None
+        self.simulator: Optional[RoundSimulator] = None
+        self.robots: Optional[RobotManager] = None
+        
+        self.current_round: Optional[str] = None
+        self.round_state = "IDLE"  # IDLE, PREPARED, RUNNING, PAUSED, ENDED
+        self.round_start_time = 0
+        self.paused_at = 0
+        
+        # Scoring
+        self.scores: Dict[str, Dict] = {}  # team_id -> round scores
+        self.peak_values: Dict[str, float] = {}  # team_id -> peak value
+        self.worst_drawdowns: Dict[str, float] = {}  # team_id -> worst DD
+        
+        # Safety limits
+        self.rate_limits: Dict[str, list] = {}  # team_id -> [timestamps]
+        self.frozen_teams: Set[str] = set()
+        
+        # Event loop
+        self.loop_task: Optional[asyncio.Task] = None
+        self.running = False
+        
+    def register_teams_from_csv(self, csv_path: str):
+        """Load teams from CSV file"""
+        import csv
+        with open(csv_path, 'r') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                team_id = row['team_id']
+                team_name = row['team_name']
+                track = row.get('track', 'advanced').lower()
+                
+                # Generate token from secret + team_id
+                token = self._generate_token(team_id)
+                
+                team = TeamInfo(
+                    team_id=team_id,
+                    team_name=team_name,
+                    track=track,
+                    token=token
+                )
+                self.teams[team_id] = team
+                self.team_tokens[token] = team_id
+                
+        print(f"Loaded {len(self.teams)} teams")
+        
+    def _generate_token(self, team_id: str) -> str:
+        """Generate deterministic token from seed and team_id"""
+        combined = f"{self.seed}:{team_id}"
+        return hashlib.sha256(combined.encode()).hexdigest()[:32]
+    
+    async def prepare_round(self, round_name: str):
+        """Prepare a new round"""
+        if self.round_state != "IDLE":
+            raise ValueError("Cannot prepare: round in progress")
+            
+        config = create_round_config(round_name)
+        
+        # Create engine
+        self.engine = MatchingEngine(config['assets'])
+        
+        # Register teams
+        for team_id in self.teams:
+            self.engine.register_team(team_id, starting_cash=100000.0)
+            
+        # Create simulator
+        seed_int = int(hashlib.md5(f"{self.seed}:{round_name}".encode()).hexdigest(), 16) % (2**31)
+        self.simulator = RoundSimulator(
+            round_name=round_name,
+            assets=config['assets'],
+            duration=config['duration'],
+            seed=seed_int
+        )
+        
+        # Create robots
+        if config['bots_allowed']:
+            self.robots = RobotManager(config['assets'], config)
+            for robot in self.robots.robots:
+                self.engine.register_team(robot.robot_id if hasattr(robot, 'robot_id') else f"ROBOT_{id(robot)}", 
+                                        starting_cash=1000000.0)
+        
+        # Reset state
+        self.current_round = round_name
+        self.round_state = "PREPARED"
+        self.scores = {team_id: {} for team_id in self.teams}
+        self.peak_values = {team_id: 100000.0 for team_id in self.teams}
+        self.worst_drawdowns = {team_id: 0.0 for team_id in self.teams}
+        self.frozen_teams = set()
+        
+        await self._broadcast_state()
+        
+        return {"status": "prepared", "round": round_name, "config": config}
+    
+    async def start_round(self):
+        """Start the prepared round"""
+        if self.round_state != "PREPARED":
+            raise ValueError("Round not prepared")
+            
+        self.round_state = "RUNNING"
+        self.round_start_time = time.time()
+        
+        # Start event loop
+        self.running = True
+        self.loop_task = asyncio.create_task(self._market_loop())
+        
+        await self._broadcast_state()
+        
+        return {"status": "started"}
+    
+    async def pause_round(self):
+        """Pause the running round"""
+        if self.round_state != "RUNNING":
+            raise ValueError("Round not running")
+            
+        self.round_state = "PAUSED"
+        self.paused_at = time.time()
+        await self._broadcast_state()
+        
+        return {"status": "paused"}
+    
+    async def resume_round(self):
+        """Resume paused round"""
+        if self.round_state != "PAUSED":
+            raise ValueError("Round not paused")
+            
+        self.round_state = "RUNNING"
+        # Adjust start time to account for pause
+        pause_duration = time.time() - self.paused_at
+        self.round_start_time += pause_duration
+        
+        await self._broadcast_state()
+        
+        return {"status": "resumed"}
+    
+    async def end_round(self):
+        """End the current round"""
+        if self.round_state not in ["RUNNING", "PAUSED"]:
+            raise ValueError("No active round")
+            
+        self.running = False
+        if self.loop_task:
+            self.loop_task.cancel()
+            
+        self.round_state = "ENDED"
+        
+        # Calculate final scores
+        await self._calculate_scores()
+        await self._broadcast_state()
+        
+        return {"status": "ended", "scores": self.scores}
+    
+    async def reset(self):
+        """Reset to idle state"""
+        self.running = False
+        if self.loop_task:
+            self.loop_task.cancel()
+            
+        self.round_state = "IDLE"
+        self.current_round = None
+        self.engine = None
+        self.simulator = None
+        self.robots = None
+        
+        await self._broadcast_state()
+        
+        return {"status": "reset"}
+    
+    async def _market_loop(self):
+        """Main market simulation loop"""
+        try:
+            while self.running and self.round_state == "RUNNING":
+                tick_start = time.time()
+                
+                # Advance simulator
+                sim_state = self.simulator.tick()
+                
+                # Get robot orders
+                if self.robots:
+                    prices = sim_state['prices']
+                    market_data = self.engine.get_market_data()
+                    robot_orders = self.robots.get_robot_orders(market_data, prices)
+                    
+                    # Submit robot orders
+                    for order in robot_orders:
+                        try:
+                            self.engine.submit_order(**order)
+                        except Exception as e:
+                            print(f"Robot order failed: {e}")
+                
+                # Check freeze conditions
+                await self._check_freeze_conditions(sim_state['prices'])
+                
+                # Broadcast market update
+                await self._broadcast_market_update(sim_state)
+                
+                # Check if round complete
+                if self.simulator.is_complete():
+                    await self.end_round()
+                    break
+                
+                # Sleep to maintain 1 tick/second
+                elapsed = time.time() - tick_start
+                sleep_time = max(0, 1.0 - elapsed)
+                await asyncio.sleep(sleep_time)
+                
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"Market loop error: {e}")
+            import traceback
+            traceback.print_exc()
+    
+    async def _check_freeze_conditions(self, prices: Dict[str, float]):
+        """Check and apply freeze rules"""
+        freeze_threshold = 0.05  # 5% drawdown
+        
+        for team_id in self.teams:
+            if team_id in self.frozen_teams:
+                continue
+                
+            state = self.engine.get_team_state(team_id, prices)
+            current_value = state.get('total_value', 100000.0)
+            
+            # Update peak
+            if current_value > self.peak_values[team_id]:
+                self.peak_values[team_id] = current_value
+            
+            # Calculate drawdown
+            peak = self.peak_values[team_id]
+            drawdown = (peak - current_value) / peak if peak > 0 else 0
+            
+            if drawdown > self.worst_drawdowns[team_id]:
+                self.worst_drawdowns[team_id] = drawdown
+            
+            # Freeze if threshold exceeded
+            if drawdown > freeze_threshold:
+                self.frozen_teams.add(team_id)
+                await self._send_to_team(team_id, {
+                    "type": "FROZEN",
+                    "reason": f"Drawdown {drawdown*100:.1f}% exceeds {freeze_threshold*100:.1f}%"
+                })
+    
+    async def handle_order(self, team_id: str, order_data: Dict) -> Dict:
+        """Handle order submission from team"""
+        # Check if frozen
+        if team_id in self.frozen_teams:
+            return {"error": "Team is frozen due to drawdown"}
+        
+        # Check round state
+        if self.round_state != "RUNNING":
+            return {"error": "Round not running"}
+        
+        # Rate limit: 5 orders per second
+        now = time.time()
+        if team_id not in self.rate_limits:
+            self.rate_limits[team_id] = []
+        
+        # Remove old timestamps
+        self.rate_limits[team_id] = [t for t in self.rate_limits[team_id] if now - t < 1.0]
+        
+        if len(self.rate_limits[team_id]) >= 5:
+            return {"error": "Rate limit exceeded (5 orders/second)"}
+        
+        self.rate_limits[team_id].append(now)
+        
+        # Submit order
+        try:
+            result = self.engine.submit_order(
+                team_id=team_id,
+                asset=order_data['asset'],
+                side=order_data['side'],
+                order_type=order_data['order_type'],
+                quantity=order_data['quantity'],
+                price=order_data.get('price')
+            )
+            
+            # Broadcast fill to team
+            if result.get('fills'):
+                await self._send_to_team(team_id, {
+                    "type": "FILLS",
+                    "fills": result['fills']
+                })
+            
+            return result
+            
+        except Exception as e:
+            return {"error": str(e)}
+    
+    async def _calculate_scores(self):
+        """Calculate final scores for the round"""
+        true_values = self.simulator.get_true_values()
+        config = create_round_config(self.current_round)
+        
+        for team_id in self.teams:
+            state = self.engine.get_team_state(team_id, true_values)
+            final_value = state.get('total_value', 100000.0)
+            
+            profit = final_value - 100000.0
+            drawdown_penalty = self.worst_drawdowns.get(team_id, 0) * 50000.0  # Half of worst DD
+            
+            score = profit - drawdown_penalty
+            
+            self.scores[team_id] = {
+                "round": self.current_round,
+                "final_value": final_value,
+                "profit": profit,
+                "worst_drawdown": self.worst_drawdowns.get(team_id, 0),
+                "score": score,
+                "points": config['points']
+            }
+    
+    async def _broadcast_state(self):
+        """Broadcast current state to all connections"""
+        config = create_round_config(self.current_round) if self.current_round else {}
+        
+        state = {
+            "type": "STATE",
+            "round": self.current_round,
+            "state": self.round_state,
+            "time": self.simulator.current_time if self.simulator else 0,
+            "duration": self.simulator.duration if self.simulator else 0,
+            "config": config
+        }
+        
+        # To all teams
+        for ws in self.connections.values():
+            try:
+                await ws.send_json(state)
+            except:
+                pass
+        
+        # To admin
+        if self.admin_ws:
+            try:
+                state["connected_teams"] = len(self.connections)
+                state["total_teams"] = len(self.teams)
+                await self.admin_ws.send_json(state)
+            except:
+                pass
+        
+        # To boards
+        for ws in self.board_ws:
+            try:
+                await ws.send_json(state)
+            except:
+                pass
+    
+    async def _broadcast_market_update(self, sim_state: Dict):
+        """Broadcast market data"""
+        market_data = self.engine.get_market_data()
+        
+        message = {
+            "type": "MARKET_UPDATE",
+            "time": sim_state['time'],
+            "prices": sim_state['prices'],
+            "market_data": market_data,
+            "events": sim_state.get('events', [])
+        }
+        
+        # Send to all teams with their position
+        for team_id, ws in self.connections.items():
+            try:
+                team_state = self.engine.get_team_state(team_id, sim_state['prices'])
+                team_message = {**message, "team_state": team_state}
+                await ws.send_json(team_message)
+            except:
+                pass
+        
+        # Send to board
+        leaderboard = self._get_leaderboard(sim_state['prices'])
+        board_message = {**message, "leaderboard": leaderboard}
+        for ws in self.board_ws:
+            try:
+                await ws.send_json(board_message)
+            except:
+                pass
+    
+    def _get_leaderboard(self, prices: Dict[str, float]) -> List[Dict]:
+        """Generate current leaderboard"""
+        standings = []
+        for team_id, team in self.teams.items():
+            state = self.engine.get_team_state(team_id, prices) if self.engine else {}
+            standings.append({
+                "team_id": team_id,
+                "team_name": team.team_name,
+                "value": state.get('total_value', 100000.0),
+                "frozen": team_id in self.frozen_teams
+            })
+        
+        standings.sort(key=lambda x: x['value'], reverse=True)
+        return standings
+    
+    async def _send_to_team(self, team_id: str, message: Dict):
+        """Send message to specific team"""
+        if team_id in self.connections:
+            try:
+                await self.connections[team_id].send_json(message)
+            except:
+                pass
+
+
+# Create app instance
+server = None
+
+
+async def handle_health(request):
+    """Health check endpoint"""
+    return web.json_response({
+        "ok": True,
+        "seed_fingerprint": server.seed_fingerprint,
+        "teams_loaded": len(server.teams),
+        "round": server.current_round,
+        "state": server.round_state
+    })
+
+
+async def handle_websocket_team(request):
+    """WebSocket handler for teams"""
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    
+    # Authenticate
+    token = request.query.get('token')
+    if not token or token not in server.team_tokens:
+        await ws.close()
+        return ws
+    
+    team_id = server.team_tokens[token]
+    server.connections[team_id] = ws
+    
+    print(f"Team {team_id} connected")
+    
+    # Send initial state
+    await ws.send_json({
+        "type": "CONNECTED",
+        "team_id": team_id,
+        "team_name": server.teams[team_id].team_name
+    })
+    
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                data = json.loads(msg.data)
+                
+                if data['type'] == 'ORDER':
+                    result = await server.handle_order(team_id, data['order'])
+                    await ws.send_json({"type": "ORDER_RESULT", "result": result})
+                    
+            elif msg.type == WSMsgType.ERROR:
+                print(f'WS error: {ws.exception()}')
+    finally:
+        if team_id in server.connections:
+            del server.connections[team_id]
+        print(f"Team {team_id} disconnected")
+    
+    return ws
+
+
+async def handle_websocket_admin(request):
+    """WebSocket handler for admin"""
+    # Check auth
+    token = request.query.get('token')
+    if token != server.admin_token:
+        return web.Response(status=403)
+    
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    server.admin_ws = ws
+    
+    print("Admin connected")
+    
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                data = json.loads(msg.data)
+                cmd = data.get('command')
+                
+                try:
+                    if cmd == 'PREPARE':
+                        result = await server.prepare_round(data['round'])
+                    elif cmd == 'START':
+                        result = await server.start_round()
+                    elif cmd == 'PAUSE':
+                        result = await server.pause_round()
+                    elif cmd == 'RESUME':
+                        result = await server.resume_round()
+                    elif cmd == 'END':
+                        result = await server.end_round()
+                    elif cmd == 'RESET':
+                        result = await server.reset()
+                    elif cmd == 'UNFREEZE':
+                        team_id = data.get('team_id')
+                        if team_id in server.frozen_teams:
+                            server.frozen_teams.remove(team_id)
+                        result = {"status": "unfrozen"}
+                    else:
+                        result = {"error": "Unknown command"}
+                    
+                    await ws.send_json({"type": "COMMAND_RESULT", "result": result})
+                    
+                except Exception as e:
+                    await ws.send_json({"type": "ERROR", "error": str(e)})
+                    
+    finally:
+        server.admin_ws = None
+        print("Admin disconnected")
+    
+    return ws
+
+
+async def handle_websocket_board(request):
+    """WebSocket handler for leaderboard display"""
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    server.board_ws.add(ws)
+    
+    print("Board connected")
+    
+    try:
+        async for msg in ws:
+            pass
+    finally:
+        server.board_ws.discard(ws)
+        print("Board disconnected")
+    
+    return ws
+
+
+def create_app():
+    """Create and configure the web application"""
+    app = web.Application()
+    
+    # Add routes
+    app.router.add_get('/health', handle_health)
+    app.router.add_get('/ws/team', handle_websocket_team)
+    app.router.add_get('/ws/admin', handle_websocket_admin)
+    app.router.add_get('/ws/board', handle_websocket_board)
+    
+    # Serve static files
+    static_dir = Path(__file__).parent.parent / 'web' / 'static'
+    if static_dir.exists():
+        app.router.add_static('/static', static_dir)
+    
+    # Serve HTML pages
+    templates_dir = Path(__file__).parent.parent / 'web' / 'templates'
+    
+    def serve_html(filename):
+        async def handler(request):
+            file_path = templates_dir / filename
+            if file_path.exists():
+                return web.FileResponse(file_path)
+            return web.Response(text="Not found", status=404)
+        return handler
+    
+    app.router.add_get('/', serve_html('team_v2.html'))
+    app.router.add_get('/admin', serve_html('admin_v2.html'))
+    app.router.add_get('/board', serve_html('board.html'))
+    
+    return app
+
+
+def main():
+    """Main entry point"""
+    global server
+    
+    import argparse
+    parser = argparse.ArgumentParser(description='Vyron Exchange Server')
+    parser.add_argument('--demo', type=int, help='Run with N demo teams')
+    parser.add_argument(
+        '--host',
+        default=os.getenv('HOST', '0.0.0.0'),
+        help='Host to bind to'
+    )
+    parser.add_argument(
+        '--port',
+        type=int,
+        default=int(os.getenv('PORT', '8000')),
+        help='Port to bind to'
+    )
+    args = parser.parse_args()
+    
+    # Get configuration
+    admin_token = os.getenv('VYRON_ADMIN_TOKEN')
+    seed = os.getenv('VYRON_SEED')
+    teams_csv = os.getenv('VYRON_TEAMS')
+
+    missing = [
+        name for name, value in (
+            ('VYRON_ADMIN_TOKEN', admin_token),
+            ('VYRON_SEED', seed),
+            ('VYRON_TEAMS', teams_csv),
+        )
+        if not value
+    ]
+    if missing:
+        raise SystemExit(
+            f"Missing required environment variable(s): {', '.join(missing)}"
+        )
+
+    # Create server
+    server = ExchangeServer(admin_token=admin_token, seed=seed)
+    
+    print(f"=== VYRON EXCHANGE ===")
+    print(f"Seed fingerprint: {server.seed_fingerprint}")
+    
+    # Load teams
+    if args.demo:
+        # Create demo teams
+        import csv
+        demo_csv = Path(__file__).parent.parent / 'data' / 'demo_teams.csv'
+        demo_csv.parent.mkdir(exist_ok=True)
+        
+        with open(demo_csv, 'w', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=['team_id', 'team_name', 'track'])
+            writer.writeheader()
+            for i in range(args.demo):
+                writer.writerow({
+                    'team_id': f'T{i+1:03d}',
+                    'team_name': f'Team {i+1}',
+                    'track': 'advanced'
+                })
+        
+        teams_path = demo_csv
+    else:
+        teams_path = Path(teams_csv)
+        if not teams_path.is_absolute():
+            teams_path = Path(__file__).parent.parent / teams_path
+    
+    if teams_path.exists():
+        server.register_teams_from_csv(str(teams_path))
+        
+        print(f"Loaded {len(server.teams)} teams")
+    else:
+        raise SystemExit(f"Teams file not found: {teams_path}")
+    
+    print(f"\nAdmin console: http://localhost:{args.port}/admin")
+    print(f"Leaderboard: http://localhost:{args.port}/board")
+    print(f"\nServer starting on {args.host}:{args.port}")
+    
+    # Create and run app
+    app = create_app()
+    web.run_app(app, host=args.host, port=args.port)
+
+
+if __name__ == '__main__':
+    main()

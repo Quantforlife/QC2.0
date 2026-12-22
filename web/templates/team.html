@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vyron Exchange - Trading</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #0a0e27;
+            color: #e0e0e0;
+            padding: 20px;
+        }
+        .container { max-width: 1400px; margin: 0 auto; }
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            padding: 20px;
+            border-radius: 10px;
+            margin-bottom: 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .header h1 { font-size: 24px; }
+        .status {
+            display: flex;
+            gap: 20px;
+            font-size: 14px;
+        }
+        .status-item {
+            background: rgba(255,255,255,0.2);
+            padding: 8px 15px;
+            border-radius: 5px;
+        }
+        .grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            gap: 20px;
+            margin-bottom: 20px;
+        }
+        .card {
+            background: #1a1f3a;
+            border-radius: 10px;
+            padding: 20px;
+            border: 1px solid #2a2f4a;
+        }
+        .card h2 {
+            font-size: 18px;
+            margin-bottom: 15px;
+            color: #667eea;
+        }
+        .asset-card {
+            background: #252a4a;
+            padding: 15px;
+            border-radius: 8px;
+            margin-bottom: 10px;
+        }
+        .asset-header {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 10px;
+        }
+        .asset-name {
+            font-size: 20px;
+            font-weight: bold;
+        }
+        .price {
+            font-size: 24px;
+            font-weight: bold;
+            color: #4ade80;
+        }
+        .book {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            font-size: 12px;
+            margin-bottom: 10px;
+        }
+        .book-side {
+            padding: 10px;
+            border-radius: 5px;
+        }
+        .bids { background: rgba(74, 222, 128, 0.1); }
+        .asks { background: rgba(248, 113, 113, 0.1); }
+        .book-level {
+            display: flex;
+            justify-content: space-between;
+            padding: 2px 0;
+        }
+        .order-form {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+        }
+        .form-group {
+            display: flex;
+            flex-direction: column;
+        }
+        .form-group label {
+            font-size: 12px;
+            margin-bottom: 5px;
+            color: #9ca3af;
+        }
+        .form-group input, .form-group select {
+            padding: 8px;
+            border: 1px solid #2a2f4a;
+            border-radius: 5px;
+            background: #1a1f3a;
+            color: #e0e0e0;
+            font-size: 14px;
+        }
+        .btn {
+            padding: 10px 20px;
+            border: none;
+            border-radius: 5px;
+            font-size: 14px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: transform 0.1s;
+        }
+        .btn:active { transform: scale(0.95); }
+        .btn-buy {
+            background: #4ade80;
+            color: #0a0e27;
+        }
+        .btn-sell {
+            background: #f87171;
+            color: #0a0e27;
+        }
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+        .positions-table {
+            width: 100%;
+            font-size: 14px;
+        }
+        .positions-table th {
+            text-align: left;
+            padding: 10px;
+            background: #252a4a;
+        }
+        .positions-table td {
+            padding: 10px;
+            border-bottom: 1px solid #2a2f4a;
+        }
+        .value-display {
+            font-size: 32px;
+            font-weight: bold;
+            text-align: center;
+            padding: 20px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            border-radius: 10px;
+            margin-bottom: 20px;
+        }
+        .news-banner {
+            background: #f59e0b;
+            color: #0a0e27;
+            padding: 15px;
+            border-radius: 8px;
+            margin-bottom: 20px;
+            font-weight: bold;
+            animation: pulse 2s infinite;
+        }
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.8; }
+        }
+        .frozen-banner {
+            background: #ef4444;
+            color: white;
+            padding: 15px;
+            border-radius: 8px;
+            margin-bottom: 20px;
+            font-weight: bold;
+        }
+        .connection-status {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            padding: 10px 15px;
+            border-radius: 5px;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        .connected {
+            background: #4ade80;
+            color: #0a0e27;
+        }
+        .disconnected {
+            background: #ef4444;
+            color: white;
+        }
+    </style>
+</head>
+<body>
+    <div class="connection-status disconnected" id="connStatus">DISCONNECTED</div>
+    
+    <div class="container">
+        <div class="header">
+            <h1>VYRON EXCHANGE</h1>
+            <div class="status">
+                <div class="status-item" id="teamName">Team</div>
+                <div class="status-item" id="roundInfo">Waiting...</div>
+                <div class="status-item" id="timeRemaining">--:--</div>
+            </div>
+        </div>
+
+        <div id="newsSection"></div>
+        <div id="frozenSection"></div>
+
+        <div class="value-display" id="totalValue">$100,000.00</div>
+
+        <div class="grid" id="assetsGrid"></div>
+
+        <div class="card">
+            <h2>Your Positions</h2>
+            <table class="positions-table" id="positionsTable">
+                <thead>
+                    <tr>
+                        <th>Asset</th>
+                        <th>Quantity</th>
+                        <th>Avg Cost</th>
+                        <th>Market Value</th>
+                        <th>P&L</th>
+                    </tr>
+                </thead>
+                <tbody id="positionsBody"></tbody>
+            </table>
+            <div style="margin-top: 15px; padding-top: 15px; border-top: 1px solid #2a2f4a;">
+                <strong>Cash:</strong> <span id="cashDisplay">$100,000.00</span>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const urlParams = new URLSearchParams(window.location.search);
+        const token = urlParams.get('t');
+        
+        if (!token) {
+            document.body.innerHTML = '<div style="text-align: center; padding: 50px; color: #ef4444;"><h1>Invalid Token</h1><p>Please use your team link</p></div>';
+        }
+
+        let ws = null;
+        let teamId = null;
+        let currentAssets = [];
+        let frozen = false;
+
+        function connect() {
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${protocol}//${window.location.host}/ws/team?token=${token}`);
+
+            ws.onopen = () => {
+                document.getElementById('connStatus').textContent = 'CONNECTED';
+                document.getElementById('connStatus').className = 'connection-status connected';
+            };
+
+            ws.onclose = () => {
+                document.getElementById('connStatus').textContent = 'DISCONNECTED';
+                document.getElementById('connStatus').className = 'connection-status disconnected';
+                setTimeout(connect, 3000);
+            };
+
+            ws.onerror = (error) => {
+                console.error('WebSocket error:', error);
+            };
+
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                handleMessage(data);
+            };
+        }
+
+        function handleMessage(data) {
+            switch(data.type) {
+                case 'CONNECTED':
+                    teamId = data.team_id;
+                    document.getElementById('teamName').textContent = data.team_name;
+                    break;
+                    
+                case 'STATE':
+                    updateState(data);
+                    break;
+                    
+                case 'MARKET_UPDATE':
+                    updateMarket(data);
+                    break;
+                    
+                case 'FROZEN':
+                    frozen = true;
+                    showFrozenBanner(data.reason);
+                    break;
+                    
+                case 'ORDER_RESULT':
+                    if (data.result.error) {
+                        alert('Order failed: ' + data.result.error);
+                    }
+                    break;
+            }
+        }
+
+        function updateState(data) {
+            const roundInfo = `${data.round || 'IDLE'} - ${data.state}`;
+            document.getElementById('roundInfo').textContent = roundInfo;
+        }
+
+        function updateMarket(data) {
+            const timeRemaining = data.time ? Math.max(0, 600 - data.time) : 0;
+            const mins = Math.floor(timeRemaining / 60);
+            const secs = timeRemaining % 60;
+            document.getElementById('timeRemaining').textContent = 
+                `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+
+            // Update assets
+            updateAssets(data.prices, data.market_data);
+
+            // Update positions
+            if (data.team_state) {
+                updatePositions(data.team_state, data.prices);
+            }
+
+            // Show news
+            updateNews(data.events);
+        }
+
+        function updateAssets(prices, marketData) {
+            const grid = document.getElementById('assetsGrid');
+            const assets = Object.keys(prices);
+            
+            if (assets.join(',') !== currentAssets.join(',')) {
+                currentAssets = assets;
+                grid.innerHTML = '';
+                
+                assets.forEach(asset => {
+                    const card = createAssetCard(asset);
+                    grid.appendChild(card);
+                });
+            }
+
+            assets.forEach(asset => {
+                const price = prices[asset];
+                const data = marketData[asset] || {};
+                
+                document.getElementById(`price-${asset}`).textContent = '$' + price.toFixed(2);
+                
+                // Update book
+                const bidsEl = document.getElementById(`bids-${asset}`);
+                const asksEl = document.getElementById(`asks-${asset}`);
+                
+                if (data.depth) {
+                    bidsEl.innerHTML = data.depth.bids.slice(0, 3).map(level =>
+                        `<div class="book-level"><span>$${level.price.toFixed(2)}</span><span>${level.quantity}</span></div>`
+                    ).join('');
+                    
+                    asksEl.innerHTML = data.depth.asks.slice(0, 3).map(level =>
+                        `<div class="book-level"><span>$${level.price.toFixed(2)}</span><span>${level.quantity}</span></div>`
+                    ).join('');
+                }
+            });
+        }
+
+        function createAssetCard(asset) {
+            const card = document.createElement('div');
+            card.className = 'card';
+            card.innerHTML = `
+                <div class="asset-card">
+                    <div class="asset-header">
+                        <div class="asset-name">${asset}</div>
+                        <div class="price" id="price-${asset}">$100.00</div>
+                    </div>
+                    <div class="book">
+                        <div class="book-side bids">
+                            <strong>Bids</strong>
+                            <div id="bids-${asset}"></div>
+                        </div>
+                        <div class="book-side asks">
+                            <strong>Asks</strong>
+                            <div id="asks-${asset}"></div>
+                        </div>
+                    </div>
+                    <form class="order-form" onsubmit="return submitOrder(event, '${asset}')">
+                        <div class="form-group">
+                            <label>Type</label>
+                            <select id="type-${asset}">
+                                <option value="LIMIT">Limit</option>
+                                <option value="MARKET">Market</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label>Quantity</label>
+                            <input type="number" id="qty-${asset}" min="1" value="10" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Price</label>
+                            <input type="number" id="price-input-${asset}" step="0.01" value="100.00">
+                        </div>
+                        <div style="display: flex; gap: 10px;">
+                            <button type="submit" class="btn btn-buy" data-side="BUY" ${frozen ? 'disabled' : ''}>BUY</button>
+                            <button type="submit" class="btn btn-sell" data-side="SELL" ${frozen ? 'disabled' : ''}>SELL</button>
+                        </div>
+                    </form>
+                </div>
+            `;
+            return card;
+        }
+
+        function submitOrder(event, asset) {
+            event.preventDefault();
+            const side = event.submitter.dataset.side;
+            
+            const orderType = document.getElementById(`type-${asset}`).value;
+            const quantity = parseInt(document.getElementById(`qty-${asset}`).value);
+            const price = orderType === 'LIMIT' ? 
+                parseFloat(document.getElementById(`price-input-${asset}`).value) : null;
+
+            const order = {
+                type: 'ORDER',
+                order: {
+                    asset,
+                    side,
+                    order_type: orderType,
+                    quantity,
+                    price
+                }
+            };
+
+            ws.send(JSON.stringify(order));
+            return false;
+        }
+
+        function updatePositions(state, prices) {
+            document.getElementById('totalValue').textContent = 
+                '$' + state.total_value.toFixed(2);
+            
+            document.getElementById('cashDisplay').textContent = 
+                '$' + state.cash.toFixed(2);
+
+            const tbody = document.getElementById('positionsBody');
+            tbody.innerHTML = '';
+
+            Object.entries(state.positions || {}).forEach(([asset, pos]) => {
+                const row = tbody.insertRow();
+                const pnl = pos.market_value - (pos.quantity * pos.avg_cost);
+                const pnlClass = pnl >= 0 ? 'color: #4ade80' : 'color: #f87171';
+                
+                row.innerHTML = `
+                    <td>${asset}</td>
+                    <td>${pos.quantity}</td>
+                    <td>$${pos.avg_cost.toFixed(2)}</td>
+                    <td>$${pos.market_value.toFixed(2)}</td>
+                    <td style="${pnlClass}">$${pnl.toFixed(2)}</td>
+                `;
+            });
+        }
+
+        function updateNews(events) {
+            const section = document.getElementById('newsSection');
+            if (events && events.length > 0) {
+                section.innerHTML = events.map(e =>
+                    `<div class="news-banner">${e.headline}</div>`
+                ).join('');
+            } else {
+                section.innerHTML = '';
+            }
+        }
+
+        function showFrozenBanner(reason) {
+            const section = document.getElementById('frozenSection');
+            section.innerHTML = `<div class="frozen-banner">⚠️ TRADING FROZEN: ${reason}</div>`;
+        }
+
+        connect();
+    </script>
+</body>
+</html>
