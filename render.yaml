@@ -14,3 +14,5 @@ services:
         sync: false
       - key: VYRON_TEAMS
         value: config/teams.csv
+      - key: VYRON_LIVE_MARKETS
+        value: "true"

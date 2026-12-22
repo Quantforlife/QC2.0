@@ -4,6 +4,7 @@ Simple, fast in-memory order matching with event sourcing
 """
 import time
 import json
+import math
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple
 from enum import Enum
@@ -244,6 +245,23 @@ class OrderBook:
             
         return {"bids": bid_levels, "asks": ask_levels}
 
+    def get_market_cost(self, quantity: int) -> Optional[float]:
+        """Return the full cost for a market buy, or None if liquidity is insufficient."""
+        remaining = quantity
+        cost = 0.0
+        heap = self.asks.copy()
+        heapq.heapify(heap)
+        while heap and remaining > 0:
+            price, _, order = heapq.heappop(heap)
+            if order.order_id not in self.orders or order.is_complete:
+                continue
+            trade_qty = min(remaining, order.remaining)
+            cost += trade_qty * price
+            remaining -= trade_qty
+            if remaining == 0:
+                return cost
+        return None
+
 
 class MatchingEngine:
     """Main exchange engine"""
@@ -253,6 +271,9 @@ class MatchingEngine:
         self.books: Dict[str, OrderBook] = {asset: OrderBook(asset) for asset in assets}
         self.positions: Dict[str, Dict[str, Position]] = {}  # team_id -> asset -> Position
         self.cash: Dict[str, float] = {}  # team_id -> cash balance
+        self.reserved_cash: Dict[str, float] = {}
+        self.reserved_positions: Dict[str, Dict[str, int]] = {}
+        self.order_reservations: Dict[str, Dict] = {}
         self.fills: List[Fill] = []
         self.order_counter = 0
         self.fill_counter = 0
@@ -261,7 +282,9 @@ class MatchingEngine:
     def register_team(self, team_id: str, starting_cash: float = 100000.0):
         """Register a team"""
         self.cash[team_id] = starting_cash
+        self.reserved_cash[team_id] = 0.0
         self.positions[team_id] = {asset: Position(asset) for asset in self.assets}
+        self.reserved_positions[team_id] = {asset: 0 for asset in self.assets}
         self._log_event("TEAM_REGISTERED", {"team_id": team_id, "cash": starting_cash})
         
     def submit_order(self, team_id: str, asset: str, side: str, 
@@ -272,20 +295,55 @@ class MatchingEngine:
             return {"error": "Invalid asset"}
         if team_id not in self.cash:
             return {"error": "Team not registered"}
-        if quantity <= 0:
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
             return {"error": "Invalid quantity"}
-            
+
+        try:
+            side_enum = Side[side.upper()]
+            order_type_enum = OrderType[order_type.upper()]
+        except (AttributeError, KeyError):
+            return {"error": "Invalid side or order type"}
+
+        if order_type_enum == OrderType.LIMIT:
+            if (isinstance(price, bool)
+                    or not isinstance(price, (int, float))
+                    or not math.isfinite(price)
+                    or price <= 0):
+                return {"error": "Invalid limit price"}
+            price = float(price)
+        elif price is not None:
+            return {"error": "Market orders must not include a price"}
+
+        available_cash = self.cash[team_id] - self.reserved_cash[team_id]
+        position = self.positions[team_id][asset]
+        available_quantity = position.quantity - self.reserved_positions[team_id][asset]
+
+        if side_enum == Side.BUY:
+            if order_type_enum == OrderType.LIMIT:
+                required_cash = quantity * price
+            else:
+                required_cash = self.books[asset].get_market_cost(quantity)
+                if required_cash is None:
+                    return {"error": "Insufficient market liquidity"}
+            if required_cash > available_cash:
+                return {"error": "Insufficient cash"}
+        elif quantity > available_quantity:
+            return {"error": "Insufficient inventory"}
+
         # Create order
         self.order_counter += 1
         order = Order(
             order_id=f"O{team_id}_{self.order_counter}",
             team_id=team_id,
             asset=asset,
-            side=Side[side.upper()],
-            order_type=OrderType[order_type.upper()],
+            side=side_enum,
+            order_type=order_type_enum,
             quantity=quantity,
             price=price
         )
+
+        if order_type_enum == OrderType.LIMIT:
+            self._reserve_order(order)
         
         # Match
         fills = self.books[asset].add_order(order)
@@ -309,11 +367,74 @@ class MatchingEngine:
     
     def cancel_order(self, team_id: str, order_id: str) -> bool:
         """Cancel an order"""
+        reservation = self.order_reservations.get(order_id)
+        if reservation and reservation['team_id'] != team_id:
+            return False
         for book in self.books.values():
             if book.cancel_order(order_id):
+                self._release_order_reservation(order_id)
                 self._log_event("ORDER_CANCELLED", {"team_id": team_id, "order_id": order_id})
                 return True
         return False
+
+    def _reserve_order(self, order: Order):
+        """Reserve cash or inventory for a resting limit order."""
+        if order.side == Side.BUY:
+            reserved = order.quantity * order.price
+            self.reserved_cash[order.team_id] += reserved
+            self.order_reservations[order.order_id] = {
+                "team_id": order.team_id,
+                "asset": order.asset,
+                "side": order.side,
+                "remaining": order.quantity,
+                "price": order.price,
+                "reserved": reserved
+            }
+        else:
+            self.reserved_positions[order.team_id][order.asset] += order.quantity
+            self.order_reservations[order.order_id] = {
+                "team_id": order.team_id,
+                "asset": order.asset,
+                "side": order.side,
+                "remaining": order.quantity,
+                "price": order.price,
+                "reserved": order.quantity
+            }
+
+    def _release_order_reservation(self, order_id: str):
+        """Release a cancelled order's reservation."""
+        reservation = self.order_reservations.pop(order_id, None)
+        if not reservation:
+            return
+        team_id = reservation['team_id']
+        if reservation['side'] == Side.BUY:
+            self.reserved_cash[team_id] -= reservation['reserved']
+        else:
+            self.reserved_positions[team_id][reservation['asset']] -= reservation['remaining']
+
+    def _release_fill_reservation(self, order_id: str, quantity: int, cost: float = 0.0):
+        """Update reservations after an order is filled."""
+        reservation = self.order_reservations.get(order_id)
+        if not reservation:
+            return
+        reservation['remaining'] -= quantity
+        team_id = reservation['team_id']
+        if reservation['side'] == Side.BUY:
+            reservation['reserved'] -= cost
+            self.reserved_cash[team_id] -= cost
+            if reservation['remaining'] == 0:
+                self.reserved_cash[team_id] -= reservation['reserved']
+                self.order_reservations.pop(order_id, None)
+            else:
+                required = reservation['remaining'] * reservation['price']
+                extra = reservation['reserved'] - required
+                if extra > 0:
+                    self.reserved_cash[team_id] -= extra
+                    reservation['reserved'] = required
+        else:
+            self.reserved_positions[team_id][reservation['asset']] -= quantity
+            if reservation['remaining'] == 0:
+                self.order_reservations.pop(order_id, None)
     
     def _apply_fill(self, fill: Fill):
         """Update positions from a fill"""
@@ -328,6 +449,12 @@ class MatchingEngine:
         seller_pos.quantity -= fill.quantity
         seller_pos.cash_effect += fill.quantity * fill.price
         self.cash[fill.seller_id] += fill.quantity * fill.price
+        self._release_fill_reservation(
+            fill.buy_order_id,
+            fill.quantity,
+            fill.quantity * fill.price
+        )
+        self._release_fill_reservation(fill.sell_order_id, fill.quantity)
     
     def get_team_state(self, team_id: str, prices: Dict[str, float]) -> Dict:
         """Get team's full state"""

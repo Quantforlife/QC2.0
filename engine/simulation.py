@@ -9,6 +9,13 @@ from typing import Dict, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 
+MARKET_SYMBOLS = {
+    "A": "BTCUSDT",
+    "B": "ETHUSDT",
+    "C": "SOLUSDT",
+    "D": "XRPUSDT"
+}
+
 
 class EventType(Enum):
     NEWS_POSITIVE = "NEWS_POSITIVE"
@@ -74,11 +81,22 @@ class PriceSimulator:
         """Change volatility regime"""
         self.volatility = vol
 
+    def set_reference_price(self, price: float):
+        """Anchor the simulation to a live market price."""
+        self.reference_price = price
+
 
 class RoundSimulator:
     """Simulates a complete trading round"""
     
-    def __init__(self, round_name: str, assets: List[str], duration: int, seed: Optional[int] = None):
+    def __init__(
+        self,
+        round_name: str,
+        assets: List[str],
+        duration: int,
+        seed: Optional[int] = None,
+        initial_prices: Optional[Dict[str, float]] = None
+    ):
         self.round_name = round_name
         self.assets = assets
         self.duration = duration  # seconds
@@ -87,8 +105,10 @@ class RoundSimulator:
         self.rng = random.Random(seed)
         
         # Price simulators
+        initial_prices = initial_prices or {}
         self.true_values = {
-            asset: 100.0 + i * 10 for i, asset in enumerate(assets)
+            asset: initial_prices.get(asset, 100.0 + i * 10)
+            for i, asset in enumerate(assets)
         }
         self.simulators = {
             asset: PriceSimulator(asset, self.true_values[asset], seed=seed)
@@ -231,7 +251,7 @@ class RoundSimulator:
             headline=f"{asset} recovering from flash crash"
         ))
     
-    def tick(self) -> Dict:
+    def tick(self, live_prices: Optional[Dict[str, float]] = None) -> Dict:
         """Advance one second, returns current state"""
         self.current_time += 1
         
@@ -250,6 +270,8 @@ class RoundSimulator:
         # Tick all price simulators
         prices = {}
         for asset, sim in self.simulators.items():
+            if live_prices and asset in live_prices:
+                sim.set_reference_price(live_prices[asset])
             prices[asset] = round(sim.tick(), 2)
         
         return {
@@ -334,4 +356,8 @@ def create_round_config(round_name: str) -> Dict:
             "description": "Final Chaos - everything at once"
         }
     }
-    return configs.get(round_name, configs["P"])
+    config = configs.get(round_name, configs["P"])
+    config["market_symbols"] = {
+        asset: MARKET_SYMBOLS[asset] for asset in config["assets"]
+    }
+    return config

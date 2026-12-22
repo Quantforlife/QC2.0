@@ -33,7 +33,19 @@ async def test_server():
     
     # Test 5: Verify key endpoints
     route_paths = [route.resource.canonical for route in routes if hasattr(route.resource, 'canonical')]
-    expected = ['/health', '/ws/team', '/ws/admin', '/ws/board', '/', '/admin', '/board']
+    expected = [
+        '/health',
+        '/ws/team',
+        '/ws/admin',
+        '/ws/board',
+        '/api/login/team',
+        '/api/login/admin',
+        '/api/logout',
+        '/',
+        '/terminal',
+        '/admin',
+        '/board'
+    ]
     
     for path in expected:
         if any(path in str(r) for r in route_paths):

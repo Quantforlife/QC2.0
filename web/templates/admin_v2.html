@@ -445,15 +445,35 @@
         let selectedRound = null;
         const logs = [];
 
-        function connect() {
+        async function connect() {
             const token = prompt('Enter admin token:');
             if (!token) {
                 addLog('No token provided', 'error');
                 return;
             }
 
+            try {
+                const response = await fetch('/api/login/admin', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-VYRON-LOGIN': '1'
+                    },
+                    body: JSON.stringify({ token })
+                });
+
+                if (!response.ok) {
+                    addLog('Invalid admin token', 'error');
+                    return;
+                }
+            } catch {
+                addLog('Unable to verify admin token', 'error');
+                return;
+            }
+
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-            ws = new WebSocket(`${protocol}//${window.location.host}/ws/admin?token=${token}`);
+            ws = new WebSocket(`${protocol}//${window.location.host}/ws/admin`);
 
             ws.onopen = () => {
                 document.getElementById('connStatus').className = 'connection-status connected';

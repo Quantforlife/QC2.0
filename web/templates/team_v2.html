@@ -4,7 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>VYRON Exchange - Professional Trading</title>
-    <script src="https://unpkg.com/lightweight-charts/dist/lightweight-charts.standalone.production.js"></script>
+    <script src="https://unpkg.com/lightweight-charts@5.4.0/dist/lightweight-charts.standalone.production.js"
+        integrity="sha384-oqMcaI4Wk8y8LxBb5ZeIshGgv++WObZxJFlX2Q4YR6G15wDLNptTLuNelkiGmQzX"
+        crossorigin="anonymous"></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         
@@ -246,6 +248,17 @@
             display: flex;
             flex-direction: column;
             gap: 12px;
+        }
+
+        .round-lock {
+            padding: 10px 12px;
+            margin-bottom: 12px;
+            background: #2a2e39;
+            border: 1px solid #434651;
+            border-radius: 4px;
+            color: #f23645;
+            font-size: 12px;
+            line-height: 1.4;
         }
 
         .form-row {
@@ -576,6 +589,9 @@
             </div>
 
             <div class="tab-content active" data-content="trade">
+                <div class="round-lock" id="roundLock">
+                    Trading locked — waiting for the admin to start the round.
+                </div>
                 <form class="order-form" id="orderForm">
                     <div class="form-group">
                         <label class="form-label">Order Type</label>
@@ -645,7 +661,9 @@
 
     <script>
         const urlParams = new URLSearchParams(window.location.search);
-        const token = urlParams.get('t');
+        const hashParams = new URLSearchParams(window.location.hash.slice(1));
+        const teamCredential = hashParams.get('t') || urlParams.get('t');
+        const authenticated = sessionStorage.getItem('vyronTeamAuthenticated') === '1';
         let connectedOnce = false;
 
         function showLogin(message = '') {
@@ -671,32 +689,63 @@
                     </form>
                 </main>`;
 
-            document.getElementById('teamLogin').addEventListener('submit', (event) => {
+            document.getElementById('teamLogin').addEventListener('submit', async (event) => {
                 event.preventDefault();
                 const input = document.getElementById('teamCredential');
                 const rawCredential = input.value.trim();
-                let teamToken = rawCredential;
-
-                if (!teamToken) {
-                    document.getElementById('loginMessage').textContent = 'Enter your team link or token.';
-                    input.focus();
-                    return;
-                }
-
-                try {
-                    const credentialUrl = new URL(rawCredential);
-                    teamToken = credentialUrl.searchParams.get('t') || teamToken;
-                } catch {
-                    // A bare token is valid input.
-                }
-
-                const loginUrl = new URL(window.location.href);
-                loginUrl.searchParams.set('t', teamToken);
-                window.location.assign(loginUrl.toString());
+                await loginWithCredential(rawCredential);
             });
         }
 
-        if (!token) {
+        async function loginWithCredential(rawCredential) {
+            let teamToken = rawCredential.trim();
+            if (!teamToken) {
+                showLogin('Enter your team link or token.');
+                return;
+            }
+
+            try {
+                const credentialUrl = new URL(rawCredential, window.location.origin);
+                teamToken = credentialUrl.searchParams.get('t')
+                    || new URLSearchParams(credentialUrl.hash.slice(1)).get('t')
+                    || teamToken;
+            } catch {
+                // A bare token is valid input.
+            }
+
+            if (!/^[0-9a-f]{32}$/i.test(teamToken)) {
+                showLogin('The team link or token is invalid.');
+                return;
+            }
+
+            try {
+                const response = await fetch('/api/login/team', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-VYRON-LOGIN': '1'
+                    },
+                    body: JSON.stringify({ token: teamToken })
+                });
+
+                if (!response.ok) {
+                    showLogin('The team link or token is invalid.');
+                    return;
+                }
+
+                sessionStorage.setItem('vyronTeamAuthenticated', '1');
+                window.location.replace(window.location.pathname);
+            } catch {
+                showLogin('Unable to verify the team token. Please try again.');
+            }
+        }
+
+        if (teamCredential) {
+            history.replaceState({}, '', window.location.pathname);
+            showLogin('Validating team link...');
+            loginWithCredential(teamCredential);
+        } else if (!authenticated) {
             showLogin();
         }
 
@@ -707,6 +756,8 @@
         let candleSeries = null;
         let priceHistory = {};
         let frozen = false;
+        let currentRoundState = 'IDLE';
+        let marketSymbols = {};
 
         // Initialize chart
         function initChart() {
@@ -754,7 +805,7 @@
         // Connect to server
         function connect() {
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-            ws = new WebSocket(`${protocol}//${window.location.host}/ws/team?token=${token}`);
+            ws = new WebSocket(`${protocol}//${window.location.host}/ws/team`);
 
             ws.onopen = () => {
                 document.getElementById('statusDot').classList.add('connected');
@@ -765,6 +816,7 @@
                 document.getElementById('statusDot').classList.remove('connected');
                 document.getElementById('statusText').textContent = 'Disconnected';
                 if (!connectedOnce) {
+                    sessionStorage.removeItem('vyronTeamAuthenticated');
                     showLogin('The team link or token is invalid.');
                     return;
                 }
@@ -796,6 +848,7 @@
                 case 'FROZEN':
                     frozen = true;
                     showFrozenWarning(data.reason);
+                    updateRoundState({ state: currentRoundState });
                     break;
                     
                 case 'ORDER_RESULT':
@@ -809,14 +862,33 @@
         }
 
         function updateRoundState(data) {
+            if (data.config && data.config.market_symbols) {
+                marketSymbols = data.config.market_symbols;
+            }
             if (data.round) {
                 document.getElementById('roundName').textContent = data.round;
             }
             if (data.state) {
-                // Update UI based on state
+                currentRoundState = data.state;
                 const tradingEnabled = data.state === 'RUNNING';
-                document.getElementById('btnBuy').disabled = !tradingEnabled || frozen;
-                document.getElementById('btnSell').disabled = !tradingEnabled || frozen;
+                const controlsLocked = !tradingEnabled || frozen;
+                ['orderType', 'quantity', 'price', 'btnBuy', 'btnSell'].forEach(id => {
+                    document.getElementById(id).disabled = controlsLocked;
+                });
+
+                const lock = document.getElementById('roundLock');
+                lock.hidden = !controlsLocked;
+                if (frozen) {
+                    lock.textContent = 'Trading frozen — the team is locked by the exchange.';
+                } else if (data.state === 'PREPARED') {
+                    lock.textContent = 'Round prepared — waiting for the admin to start trading.';
+                } else if (data.state === 'PAUSED') {
+                    lock.textContent = 'Trading paused — waiting for the admin to resume.';
+                } else if (data.state === 'RUNNING') {
+                    lock.textContent = '';
+                } else {
+                    lock.textContent = 'Trading locked — waiting for the admin to start the round.';
+                }
             }
         }
 
@@ -865,7 +937,7 @@
                     item.dataset.asset = asset;
                     item.onclick = () => selectAsset(asset);
                     item.innerHTML = `
-                        <div class="asset-symbol">${asset}</div>
+                        <div class="asset-symbol">${marketSymbols[asset] || asset}</div>
                         <div class="asset-price" data-price="${asset}">$${prices[asset].toFixed(2)}</div>
                         <div class="asset-change" data-change="${asset}">-</div>
                     `;
@@ -951,7 +1023,7 @@
             document.querySelectorAll('.asset-item').forEach(el => el.classList.remove('active'));
             document.querySelector(`[data-asset="${asset}"]`)?.classList.add('active');
             
-            document.getElementById('chartAssetName').textContent = asset;
+            document.getElementById('chartAssetName').textContent = marketSymbols[asset] || asset;
             
             // Reset chart
             if (priceHistory[asset] && candleSeries) {
@@ -1019,6 +1091,11 @@
         }
 
         function submitOrder(side) {
+            if (currentRoundState !== 'RUNNING') {
+                showToast('Trading is locked until the admin starts the round.', 'error');
+                return;
+            }
+
             if (frozen) {
                 showToast('Trading is frozen', 'error');
                 return;
@@ -1088,7 +1165,7 @@
             warning.textContent = `🔒 ${reason}`;
         }
 
-        if (token) {
+        if (authenticated) {
             // Event listeners
             document.getElementById('orderType').addEventListener('change', (e) => {
                 document.getElementById('priceGroup').style.display =

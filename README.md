@@ -43,6 +43,7 @@ The server listens on `http://localhost:8000` by default.
 | `VYRON_ADMIN_TOKEN` | Yes | None | Authenticates the admin WebSocket |
 | `VYRON_SEED` | Yes | None | Deterministically derives team tokens |
 | `VYRON_TEAMS` | Yes | None | CSV roster path |
+| `VYRON_LIVE_MARKETS` | No | `true` | Use live Binance prices for A-D |
 | `HOST` | No | `0.0.0.0` | Bind address |
 | `PORT` | No | `8000` | HTTP/WebSocket listen port |
 
@@ -77,6 +78,10 @@ token.
 
 The browser interfaces automatically switch between `ws://` and `wss://`
 according to the page protocol.
+
+Team credentials are exchanged through a same-origin login endpoint and stored
+in an HttpOnly session cookie. Team links use a URL fragment, so the token is
+not sent to the server or included in server access logs.
 
 ## Validation
 

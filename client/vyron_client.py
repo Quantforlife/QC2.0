@@ -4,7 +4,9 @@ Simple bot interface for automated trading
 """
 import asyncio
 import json
+import aiohttp
 import websockets
+from urllib.parse import urlparse
 from typing import Dict, List, Callable, Optional
 
 
@@ -37,8 +39,33 @@ class VyronClient:
         
     async def connect(self):
         """Connect to the exchange"""
-        uri = f"{self.url}/ws/team?token={self.token}"
-        self.ws = await websockets.connect(uri)
+        parsed = urlparse(self.url)
+        http_scheme = 'https' if parsed.scheme == 'wss' else 'http'
+        http_url = f"{http_scheme}://{parsed.netloc}"
+        origin = http_url
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{http_url}/api/login/team",
+                json={"token": self.token},
+                headers={
+                    "Origin": origin,
+                    "X-VYRON-LOGIN": "1"
+                }
+            ) as response:
+                if response.status != 200:
+                    raise RuntimeError("Invalid team token")
+                cookie = response.cookies.get('team_session')
+                if not cookie:
+                    raise RuntimeError("Login did not create a team session")
+                session_cookie = f"team_session={cookie.value}"
+
+        ws_scheme = 'wss' if parsed.scheme == 'wss' else 'ws'
+        uri = f"{ws_scheme}://{parsed.netloc}/ws/team"
+        self.ws = await websockets.connect(
+            uri,
+            additional_headers={"Cookie": session_cookie}
+        )
         print(f"Connected to {self.url}")
         
     async def _listen(self):

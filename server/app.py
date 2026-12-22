@@ -8,20 +8,62 @@ import json
 import time
 import asyncio
 import hashlib
+import math
 import secrets
 from pathlib import Path
+from urllib.parse import quote
 from typing import Dict, List, Set, Optional
 from dataclasses import dataclass, asdict
 
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from aiohttp import web
-from aiohttp import WSMsgType
+import aiohttp
+from aiohttp import web, ContentTypeError, WSMsgType
 
 from engine.matching import MatchingEngine
-from engine.simulation import RoundSimulator, create_round_config
+from engine.simulation import MARKET_SYMBOLS, RoundSimulator, create_round_config
 from engine.robots import RobotManager
+
+LIVE_MARKET_SYMBOLS = MARKET_SYMBOLS
+
+
+async def fetch_live_prices(assets):
+    """Fetch current Binance prices for the configured exchange assets."""
+    symbols = [LIVE_MARKET_SYMBOLS[asset] for asset in assets]
+    timeout = aiohttp.ClientTimeout(total=5)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        query = quote(json.dumps(symbols, separators=(',', ':')), safe='')
+        async with session.get(
+            f'https://api.binance.com/api/v3/ticker/price?symbols={query}'
+        ) as response:
+            if response.status != 200:
+                raise RuntimeError(f"Live market data returned HTTP {response.status}")
+            payload = await response.json()
+
+    if not isinstance(payload, list):
+        raise RuntimeError("Live market data returned an invalid response")
+
+    by_symbol = {}
+    for item in payload:
+        if not isinstance(item, dict):
+            raise RuntimeError("Live market data contained an invalid entry")
+        symbol = item.get('symbol')
+        try:
+            price = float(item.get('price'))
+        except (AttributeError, TypeError, ValueError):
+            raise RuntimeError("Live market data contained an invalid price")
+        if not symbol or not math.isfinite(price) or price <= 0:
+            raise RuntimeError("Live market data contained an invalid price")
+        by_symbol[symbol] = price
+
+    prices = {}
+    for asset in assets:
+        symbol = LIVE_MARKET_SYMBOLS[asset]
+        if symbol not in by_symbol:
+            raise RuntimeError(f"Live market data missing {symbol}")
+        prices[asset] = by_symbol[symbol]
+    return prices
 
 
 @dataclass
@@ -35,14 +77,25 @@ class TeamInfo:
 class ExchangeServer:
     """Main exchange server"""
     
-    def __init__(self, admin_token: str, seed: Optional[str] = None):
+    def __init__(
+        self,
+        admin_token: str,
+        seed: Optional[str] = None,
+        live_markets: bool = False
+    ):
         self.admin_token = admin_token
         self.seed = seed or secrets.token_hex(16)
         self.seed_fingerprint = hashlib.sha256(self.seed.encode()).hexdigest()[:16]
+        self.live_markets = live_markets
+        self.last_error: Optional[str] = None
         
         # Teams
         self.teams: Dict[str, TeamInfo] = {}
         self.team_tokens: Dict[str, str] = {}  # token -> team_id
+        self.team_sessions: Dict[str, tuple] = {}
+        self.admin_sessions: Dict[str, float] = {}
+        self.login_attempts: Dict[str, List[float]] = {}
+        self.session_ttl = 8 * 60 * 60
         
         # WebSocket connections
         self.connections: Dict[str, web.WebSocketResponse] = {}  # team_id -> ws
@@ -100,6 +153,72 @@ class ExchangeServer:
         """Generate deterministic token from seed and team_id"""
         combined = f"{self.seed}:{team_id}"
         return hashlib.sha256(combined.encode()).hexdigest()[:32]
+
+    def verify_team_token(self, token: str) -> Optional[str]:
+        """Return the team for a valid token using constant-time comparison."""
+        if not isinstance(token, str) or len(token) != 32:
+            return None
+        for stored_token, team_id in self.team_tokens.items():
+            if secrets.compare_digest(stored_token, token):
+                return team_id
+        return None
+
+    def verify_admin_token(self, token: str) -> bool:
+        """Return whether an admin token is valid."""
+        if not isinstance(token, str):
+            return False
+        return secrets.compare_digest(self.admin_token, token)
+
+    def create_team_session(self, team_id: str) -> str:
+        session_id = secrets.token_urlsafe(32)
+        self.team_sessions[session_id] = (team_id, time.time() + self.session_ttl)
+        return session_id
+
+    def resolve_team_session(self, session_id: Optional[str]) -> Optional[str]:
+        if not session_id:
+            return None
+        record = self.team_sessions.get(session_id)
+        if not record:
+            return None
+        team_id, expires_at = record
+        if time.time() >= expires_at:
+            self.team_sessions.pop(session_id, None)
+            return None
+        return team_id
+
+    def create_admin_session(self) -> str:
+        session_id = secrets.token_urlsafe(32)
+        self.admin_sessions[session_id] = time.time() + self.session_ttl
+        return session_id
+
+    def resolve_admin_session(self, session_id: Optional[str]) -> bool:
+        if not session_id:
+            return False
+        expires_at = self.admin_sessions.get(session_id)
+        if expires_at is None:
+            return False
+        if time.time() >= expires_at:
+            self.admin_sessions.pop(session_id, None)
+            return False
+        return True
+
+    def revoke_session(self, session_id: Optional[str]):
+        if session_id:
+            self.team_sessions.pop(session_id, None)
+            self.admin_sessions.pop(session_id, None)
+
+    def allow_login_attempt(self, remote: Optional[str]) -> bool:
+        """Throttle login attempts per remote address."""
+        key = remote or "unknown"
+        now = time.time()
+        attempts = [timestamp for timestamp in self.login_attempts.get(key, [])
+                    if now - timestamp < 60]
+        if len(attempts) >= 5:
+            self.login_attempts[key] = attempts
+            return False
+        attempts.append(now)
+        self.login_attempts[key] = attempts
+        return True
     
     async def prepare_round(self, round_name: str):
         """Prepare a new round"""
@@ -107,6 +226,8 @@ class ExchangeServer:
             raise ValueError("Cannot prepare: round in progress")
             
         config = create_round_config(round_name)
+        self.last_error = None
+        initial_prices = await fetch_live_prices(config['assets']) if self.live_markets else None
         
         # Create engine
         self.engine = MatchingEngine(config['assets'])
@@ -121,7 +242,8 @@ class ExchangeServer:
             round_name=round_name,
             assets=config['assets'],
             duration=config['duration'],
-            seed=seed_int
+            seed=seed_int,
+            initial_prices=initial_prices
         )
         
         # Create robots
@@ -224,7 +346,11 @@ class ExchangeServer:
                 tick_start = time.time()
                 
                 # Advance simulator
-                sim_state = self.simulator.tick()
+                live_prices = (
+                    await fetch_live_prices(self.simulator.assets)
+                    if self.live_markets else None
+                )
+                sim_state = self.simulator.tick(live_prices)
                 
                 # Get robot orders
                 if self.robots:
@@ -258,9 +384,10 @@ class ExchangeServer:
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            print(f"Market loop error: {e}")
-            import traceback
-            traceback.print_exc()
+            self.running = False
+            self.round_state = "ENDED"
+            self.last_error = str(e)
+            await self._broadcast_state()
     
     async def _check_freeze_conditions(self, prices: Dict[str, float]):
         """Check and apply freeze rules"""
@@ -361,18 +488,22 @@ class ExchangeServer:
                 "points": config['points']
             }
     
-    async def _broadcast_state(self):
-        """Broadcast current state to all connections"""
+    def get_state(self) -> Dict:
+        """Return the current round state."""
         config = create_round_config(self.current_round) if self.current_round else {}
-        
-        state = {
+        return {
             "type": "STATE",
             "round": self.current_round,
             "state": self.round_state,
             "time": self.simulator.current_time if self.simulator else 0,
             "duration": self.simulator.duration if self.simulator else 0,
-            "config": config
+            "config": config,
+            "error": self.last_error
         }
+
+    async def _broadcast_state(self):
+        """Broadcast current state to all connections"""
+        state = self.get_state()
         
         # To all teams
         for ws in self.connections.values():
@@ -466,18 +597,102 @@ async def handle_health(request):
     })
 
 
+def _valid_login_request(request) -> bool:
+    """Require same-origin browser login with an explicit login header."""
+    if request.headers.get('X-VYRON-LOGIN') != '1':
+        return False
+    origin = request.headers.get('Origin')
+    if not origin:
+        return False
+    forwarded_proto = request.headers.get('X-Forwarded-Proto')
+    protocol = forwarded_proto.split(',', 1)[0].strip() if forwarded_proto else request.scheme
+    return origin == f"{protocol}://{request.host}"
+
+
+def _set_session_cookie(request, response, name: str, session_id: str):
+    forwarded_proto = request.headers.get('X-Forwarded-Proto')
+    secure = (forwarded_proto or request.scheme).split(',', 1)[0].strip() == 'https'
+    response.set_cookie(
+        name,
+        session_id,
+        httponly=True,
+        secure=secure,
+        samesite='Strict',
+        max_age=server.session_ttl,
+        path='/'
+    )
+
+
+async def _read_login_token(request) -> Optional[str]:
+    try:
+        data = await request.json()
+    except (ContentTypeError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    token = data.get('token')
+    return token if isinstance(token, str) else None
+
+
+async def handle_login_team(request):
+    """Verify a team token and create an HttpOnly session cookie."""
+    if not _valid_login_request(request):
+        return web.json_response({"error": "Invalid login request"}, status=403)
+    if not server.allow_login_attempt(request.remote):
+        return web.json_response({"error": "Too many login attempts"}, status=429)
+
+    token = await _read_login_token(request)
+    team_id = server.verify_team_token(token) if token else None
+    if not team_id:
+        return web.json_response({"error": "Invalid team credentials"}, status=401)
+
+    session_id = server.create_team_session(team_id)
+    response = web.json_response({
+        "ok": True,
+        "team_id": team_id,
+        "team_name": server.teams[team_id].team_name
+    })
+    _set_session_cookie(request, response, 'team_session', session_id)
+    return response
+
+
+async def handle_login_admin(request):
+    """Verify an admin token and create an HttpOnly session cookie."""
+    if not _valid_login_request(request):
+        return web.json_response({"error": "Invalid login request"}, status=403)
+    if not server.allow_login_attempt(request.remote):
+        return web.json_response({"error": "Too many login attempts"}, status=429)
+
+    token = await _read_login_token(request)
+    if not token or not server.verify_admin_token(token):
+        return web.json_response({"error": "Invalid admin credentials"}, status=401)
+
+    session_id = server.create_admin_session()
+    response = web.json_response({"ok": True})
+    _set_session_cookie(request, response, 'admin_session', session_id)
+    return response
+
+
+async def handle_logout(request):
+    """Revoke the current session and expire its cookie."""
+    if not _valid_login_request(request):
+        return web.json_response({"error": "Invalid logout request"}, status=403)
+    session_id = request.cookies.get('team_session') or request.cookies.get('admin_session')
+    server.revoke_session(session_id)
+    response = web.json_response({"ok": True})
+    response.del_cookie('team_session', path='/')
+    response.del_cookie('admin_session', path='/')
+    return response
+
+
 async def handle_websocket_team(request):
     """WebSocket handler for teams"""
+    team_id = server.resolve_team_session(request.cookies.get('team_session'))
+    if not team_id:
+        return web.Response(status=401)
+
     ws = web.WebSocketResponse()
     await ws.prepare(request)
-    
-    # Authenticate
-    token = request.query.get('token')
-    if not token or token not in server.team_tokens:
-        await ws.close()
-        return ws
-    
-    team_id = server.team_tokens[token]
     server.connections[team_id] = ws
     
     print(f"Team {team_id} connected")
@@ -488,6 +703,7 @@ async def handle_websocket_team(request):
         "team_id": team_id,
         "team_name": server.teams[team_id].team_name
     })
+    await ws.send_json(server.get_state())
     
     try:
         async for msg in ws:
@@ -510,10 +726,8 @@ async def handle_websocket_team(request):
 
 async def handle_websocket_admin(request):
     """WebSocket handler for admin"""
-    # Check auth
-    token = request.query.get('token')
-    if token != server.admin_token:
-        return web.Response(status=403)
+    if not server.resolve_admin_session(request.cookies.get('admin_session')):
+        return web.Response(status=401)
     
     ws = web.WebSocketResponse()
     await ws.prepare(request)
@@ -580,13 +794,16 @@ async def handle_websocket_board(request):
 
 def create_app():
     """Create and configure the web application"""
-    app = web.Application()
+    app = web.Application(client_max_size=4096)
     
     # Add routes
     app.router.add_get('/health', handle_health)
     app.router.add_get('/ws/team', handle_websocket_team)
     app.router.add_get('/ws/admin', handle_websocket_admin)
     app.router.add_get('/ws/board', handle_websocket_board)
+    app.router.add_post('/api/login/team', handle_login_team)
+    app.router.add_post('/api/login/admin', handle_login_admin)
+    app.router.add_post('/api/logout', handle_logout)
     
     # Serve static files
     static_dir = Path(__file__).parent.parent / 'web' / 'static'
@@ -605,6 +822,7 @@ def create_app():
         return handler
     
     app.router.add_get('/', serve_html('team_v2.html'))
+    app.router.add_get('/terminal', serve_html('team_v2.html'))
     app.router.add_get('/admin', serve_html('admin_v2.html'))
     app.router.add_get('/board', serve_html('board.html'))
     
@@ -650,7 +868,14 @@ def main():
         )
 
     # Create server
-    server = ExchangeServer(admin_token=admin_token, seed=seed)
+    live_markets = os.getenv('VYRON_LIVE_MARKETS', 'true').lower() in (
+        '1', 'true', 'yes', 'on'
+    )
+    server = ExchangeServer(
+        admin_token=admin_token,
+        seed=seed,
+        live_markets=live_markets
+    )
     
     print(f"=== VYRON EXCHANGE ===")
     print(f"Seed fingerprint: {server.seed_fingerprint}")

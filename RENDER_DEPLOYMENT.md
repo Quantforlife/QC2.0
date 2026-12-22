@@ -31,8 +31,9 @@ openssl rand -hex 32
 
 Run it twice. Store the outputs only in Render. Never commit real secrets.
 
-The Blueprint sets `VYRON_TEAMS=config/teams.csv`. Render supplies `PORT`
-automatically; do not add it as a variable.
+The Blueprint sets `VYRON_TEAMS=config/teams.csv` and
+`VYRON_LIVE_MARKETS=true`. Render supplies `PORT` automatically; do not add it
+as a variable.
 
 ## 3. Configure the roster
 
@@ -90,11 +91,15 @@ import hashlib
 seed = "YOUR_STABLE_SEED"
 team_id = "T001"
 token = hashlib.sha256(f"{seed}:{team_id}".encode()).hexdigest()[:32]
-print(f"https://YOUR-SERVICE.onrender.com/?t={token}")
+print(f"https://YOUR-SERVICE.onrender.com/#t={token}")
 PY
 ```
 
 Use the exact deployed `VYRON_SEED`. Do not print or commit real team links.
+
+The fragment (`#t=...`) is handled by the browser and is not sent to Render.
+The team interface validates the token through a login endpoint, sets an
+HttpOnly session cookie, and removes the credential from the address bar.
 
 ## 6. Operational checklist
 
