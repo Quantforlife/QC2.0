@@ -646,9 +646,58 @@
     <script>
         const urlParams = new URLSearchParams(window.location.search);
         const token = urlParams.get('t');
-        
+        let connectedOnce = false;
+
+        function showLogin(message = '') {
+            document.body.innerHTML = `
+                <main style="display:flex;align-items:center;justify-content:center;height:100vh;padding:24px;">
+                    <form id="teamLogin" style="width:min(420px,100%);padding:32px;background:#1e222d;border:1px solid #2a2e39;border-radius:10px;">
+                        <h1 style="margin-bottom:8px;color:#d1d4dc;font-size:24px;">Team login</h1>
+                        <p style="margin-bottom:24px;color:#787b86;line-height:1.5;">
+                            Enter your team link or team token.
+                        </p>
+                        <label for="teamCredential" style="display:block;margin-bottom:8px;color:#d1d4dc;font-size:13px;">
+                            Team link or token
+                        </label>
+                        <input id="teamCredential" type="text" autocomplete="off" autofocus
+                            style="width:100%;padding:12px;margin-bottom:12px;background:#131722;border:1px solid #2a2e39;border-radius:6px;color:#d1d4dc;font-size:14px;">
+                        <p id="loginMessage" style="min-height:20px;margin-bottom:12px;color:#f23645;font-size:13px;">
+                            ${message}
+                        </p>
+                        <button type="submit"
+                            style="width:100%;padding:12px;background:#2962ff;border:0;border-radius:6px;color:#fff;font-size:14px;font-weight:600;cursor:pointer;">
+                            Log in
+                        </button>
+                    </form>
+                </main>`;
+
+            document.getElementById('teamLogin').addEventListener('submit', (event) => {
+                event.preventDefault();
+                const input = document.getElementById('teamCredential');
+                const rawCredential = input.value.trim();
+                let teamToken = rawCredential;
+
+                if (!teamToken) {
+                    document.getElementById('loginMessage').textContent = 'Enter your team link or token.';
+                    input.focus();
+                    return;
+                }
+
+                try {
+                    const credentialUrl = new URL(rawCredential);
+                    teamToken = credentialUrl.searchParams.get('t') || teamToken;
+                } catch {
+                    // A bare token is valid input.
+                }
+
+                const loginUrl = new URL(window.location.href);
+                loginUrl.searchParams.set('t', teamToken);
+                window.location.assign(loginUrl.toString());
+            });
+        }
+
         if (!token) {
-            document.body.innerHTML = '<div style="display: flex; align-items: center; justify-content: center; height: 100vh; flex-direction: column; gap: 16px;"><h1 style="color: #f23645;">Invalid Token</h1><p style="color: #787b86;">Please use your team link</p></div>';
+            showLogin();
         }
 
         let ws = null;
@@ -715,6 +764,10 @@
             ws.onclose = () => {
                 document.getElementById('statusDot').classList.remove('connected');
                 document.getElementById('statusText').textContent = 'Disconnected';
+                if (!connectedOnce) {
+                    showLogin('The team link or token is invalid.');
+                    return;
+                }
                 setTimeout(connect, 3000);
             };
 
@@ -727,6 +780,7 @@
         function handleMessage(data) {
             switch(data.type) {
                 case 'CONNECTED':
+                    connectedOnce = true;
                     teamId = data.team_id;
                     showToast(`Connected as ${data.team_name}`, 'success');
                     break;
@@ -1034,28 +1088,30 @@
             warning.textContent = `🔒 ${reason}`;
         }
 
-        // Event listeners
-        document.getElementById('orderType').addEventListener('change', (e) => {
-            document.getElementById('priceGroup').style.display = 
-                e.target.value === 'MARKET' ? 'none' : 'block';
-        });
-
-        document.getElementById('btnBuy').addEventListener('click', () => submitOrder('BUY'));
-        document.getElementById('btnSell').addEventListener('click', () => submitOrder('SELL'));
-
-        document.querySelectorAll('.tab').forEach(tab => {
-            tab.addEventListener('click', () => {
-                const tabName = tab.dataset.tab;
-                document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-                document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-                tab.classList.add('active');
-                document.querySelector(`[data-content="${tabName}"]`).classList.add('active');
+        if (token) {
+            // Event listeners
+            document.getElementById('orderType').addEventListener('change', (e) => {
+                document.getElementById('priceGroup').style.display =
+                    e.target.value === 'MARKET' ? 'none' : 'block';
             });
-        });
 
-        // Initialize
-        initChart();
-        connect();
+            document.getElementById('btnBuy').addEventListener('click', () => submitOrder('BUY'));
+            document.getElementById('btnSell').addEventListener('click', () => submitOrder('SELL'));
+
+            document.querySelectorAll('.tab').forEach(tab => {
+                tab.addEventListener('click', () => {
+                    const tabName = tab.dataset.tab;
+                    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+                    document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+                    tab.classList.add('active');
+                    document.querySelector(`[data-content="${tabName}"]`).classList.add('active');
+                });
+            });
+
+            // Initialize
+            initChart();
+            connect();
+        }
     </script>
 </body>
 </html>
